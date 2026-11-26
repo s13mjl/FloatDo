@@ -7,9 +7,13 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_CONTROL, VK_DELETE,
-    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_Y, VK_Z,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_C, VK_CONTROL, VK_DELETE,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_V, VK_X, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
@@ -446,6 +450,62 @@ unsafe fn caret_from_x(s: &TaskWinState, x: i32) -> usize {
     SelectObject(hdc, old);
     ReleaseDC(s.hwnd, hdc);
     result
+}
+
+/// 剪切板文本格式（CF_UNICODETEXT）。
+const CF_UNICODETEXT: u32 = 13;
+
+/// 读取剪贴板中的文本（UTF-16）。
+unsafe fn clipboard_get_text() -> Option<String> {
+    if OpenClipboard(None).is_err() {
+        return None;
+    }
+    let mut result = None;
+    if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+        if !handle.is_invalid() {
+            let hmem = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                result = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(hmem);
+            }
+        }
+    }
+    let _ = CloseClipboard();
+    result
+}
+
+/// 把文本写入剪贴板（UTF-16），成功返回 true。
+unsafe fn clipboard_set_text(text: &str) -> bool {
+    if OpenClipboard(None).is_err() {
+        return false;
+    }
+    let mut ok = false;
+    if EmptyClipboard().is_ok() {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                // 成功后内存归系统所有，不能释放
+                if SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok() {
+                    ok = true;
+                } else {
+                    let _ = GlobalFree(hmem);
+                }
+            } else {
+                let _ = GlobalFree(hmem);
+            }
+        }
+    }
+    let _ = CloseClipboard();
+    ok
 }
 
 /// 退出编辑/新建状态并清空输入框。
@@ -978,6 +1038,29 @@ unsafe extern "system" fn task_wndproc(
                         buf_remove_at(&mut s.input_buffer, s.input_caret);
                     }
                     s.sel_anchor = None;
+                    handled = true;
+                } else if ctrl && (vk == VK_C.0 || vk == VK_X.0 || vk == VK_V.0) {
+                    // 复制 / 剪切 / 粘贴
+                    if vk == VK_V.0 {
+                        if let Some(text) = clipboard_get_text() {
+                            let cleaned = text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " ");
+                            delete_selection(s);
+                            for ch in cleaned.chars() {
+                                if ch.is_control() {
+                                    continue;
+                                }
+                                buf_insert(&mut s.input_buffer, s.input_caret, ch);
+                                s.input_caret += 1;
+                            }
+                            s.sel_anchor = None;
+                        }
+                    } else if let Some((a, b)) = sel_range(s) {
+                        let text: String = s.input_buffer.chars().skip(a).take(b - a).collect();
+                        if clipboard_set_text(&text) && vk == VK_X.0 {
+                            delete_selection(s);
+                            s.sel_anchor = None;
+                        }
+                    }
                     handled = true;
                 } else if vk == VK_A.0 && ctrl {
                     s.sel_anchor = Some(0);
