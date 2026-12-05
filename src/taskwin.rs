@@ -11,6 +11,11 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::UI::Input::Ime::{
+    CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING,
+    ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+    ImmSetCompositionWindow,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_C, VK_CONTROL, VK_DELETE,
     VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_V, VK_X, VK_Y, VK_Z,
@@ -93,6 +98,10 @@ pub struct TaskWinState {
     pub sb_grab: i32,
     /// 新增或编辑任务时设置的重要性：0 默认、1 重要、2 非常重要。
     pub input_priority: u8,
+    /// 输入法正在组字（拼音未上屏）。
+    pub composing: bool,
+    /// 输入法当前组合串（拼音字母），组字期间内嵌绘制在输入框内。
+    pub comp_str: String,
     /// 正在编辑的任务 id；None 表示输入框用于新建任务。
     pub editing_id: Option<String>,
     pub drag_off: POINT,
@@ -110,6 +119,11 @@ pub struct TaskWinState {
     /// 复用的离屏位图内存 DC（DIB 由它长期持有）。
     pub mem_dc: HDC,
     pub dib_bits: *mut core::ffi::c_void,
+    /// 静态层缓存：列表 / 标题等不变内容的成品像素，打字时整块复用。
+    pub cache_bits: *mut core::ffi::c_void,
+    /// 缓存位图句柄（仅保活，像素通过 cache_bits 访问）。
+    pub _cache_bmp: HBITMAP,
+    pub cache_valid: bool,
 }
 
 /// 日期选择弹层状态。
@@ -173,6 +187,10 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
         let dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut dib_bits, None, 0).unwrap();
         let mem_dc = CreateCompatibleDC(screen);
         SelectObject(mem_dc, dib);
+
+        // 静态层缓存位图（像素直接通过指针访问，句柄只用于保活）
+        let mut cache_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let cache_bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut cache_bits, None, 0).unwrap();
         ReleaseDC(None, screen);
 
         let st = Box::leak(Box::new(TaskWinState {
@@ -187,6 +205,8 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             sb_dragging: false,
             sb_grab: 0,
             input_priority: 0,
+            composing: false,
+            comp_str: String::new(),
             editing_id: None,
             drag_off: POINT::default(),
             dragging: false,
@@ -201,8 +221,14 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             caret_on: false,
             mem_dc,
             dib_bits,
+            cache_bits,
+            _cache_bmp: cache_bmp,
+            cache_valid: false,
         }));
         TASKWIN = st;
+
+        // 接入 TSF：输入法进入 UI-less 模式，组合串由输入框内嵌绘制
+        crate::tsf::init(hwnd);
 
         // 日期选择弹层：预先创建，点日期胶囊时按需显示
         let cal_class = w!("FloatDoCalClass");
@@ -263,6 +289,8 @@ pub fn hide_current() {
             let st = &mut *TASKWIN;
             let _ = KillTimer(st.hwnd, TIMER_CARET);
             st.caret_on = false;
+            st.composing = false;
+            st.comp_str.clear();
             hide_calendar();
             ShowWindow(st.hwnd, SW_HIDE);
         }
@@ -508,14 +536,175 @@ unsafe fn clipboard_set_text(text: &str) -> bool {
     ok
 }
 
+// ---------- 文本度量与输入法 ----------
+
+/// 临时诊断日志：记录输入法消息，便于定位中文组字问题。
+pub(crate) fn ime_log(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("floatdo_ime.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
+/// 用指定字体度量文本宽高；空串返回行高（宽为 0）。
+unsafe fn text_extent(hdc: HDC, font: HFONT, text: &str) -> (i32, i32) {
+    let old = SelectObject(hdc, font);
+    let mut sz = SIZE::default();
+    if text.is_empty() {
+        let sample: Vec<u16> = "Ag".encode_utf16().collect();
+        GetTextExtentPoint32W(hdc, &sample, &mut sz);
+        SelectObject(hdc, old);
+        (0, if sz.cy > 0 { sz.cy } else { 20 })
+    } else {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        GetTextExtentPoint32W(hdc, &wide, &mut sz);
+        SelectObject(hdc, old);
+        (sz.cx, if sz.cy > 0 { sz.cy } else { 20 })
+    }
+}
+
+unsafe fn text_w(hdc: HDC, font: HFONT, text: &str) -> i32 {
+    text_extent(hdc, font, text).0
+}
+
+/// 从输入法上下文读取组合串 / 结果串。
+unsafe fn ime_string(himc: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
+    let bytes = ImmGetCompositionStringW(himc, kind, None, 0);
+    if bytes <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+    let got = ImmGetCompositionStringW(
+        himc,
+        kind,
+        Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+        bytes as u32,
+    );
+    if got <= 0 {
+        return None;
+    }
+    let n = ((got as usize) / 2).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// 把输入法的组合窗口定位到输入框光标处（候选框跟随其后）。
+unsafe fn position_ime_window(hwnd: HWND, s: &TaskWinState) {
+    let himc = ImmGetContext(hwnd);
+    if himc.is_invalid() {
+        return;
+    }
+    let prefix: String = s.input_buffer.chars().take(s.input_caret).collect();
+    let x = 20 + 12 + text_w(s.mem_dc, s.font_item, &prefix)
+        + text_w(s.mem_dc, s.font_item, &s.comp_str);
+    let y = TITLE_H + HEADER_H + INPUT_H - 12;
+    let cf = COMPOSITIONFORM {
+        dwStyle: CFS_POINT,
+        ptCurrentPos: POINT { x, y },
+        rcArea: RECT::default(),
+    };
+    let _ = ImmSetCompositionWindow(himc, &cf);
+    let _ = ImmReleaseContext(hwnd, himc);
+}
+
+// ---------- TSF 回调（由 tsf.rs 调用） ----------
+
+/// 输入框光标的屏幕矩形，供输入法定位候选框。
+pub fn tsf_caret_rect() -> RECT {
+    unsafe {
+        if TASKWIN.is_null() {
+            return RECT { left: 0, top: 0, right: 1, bottom: 1 };
+        }
+        let s = st();
+        let prefix: String = s.input_buffer.chars().take(s.input_caret).collect();
+        let x = 20 + 12 + text_w(s.mem_dc, s.font_item, &prefix)
+            + text_w(s.mem_dc, s.font_item, &s.comp_str);
+        let (_, h) = text_extent(s.mem_dc, s.font_item, "");
+        let mut p = POINT { x, y: TITLE_H + HEADER_H + (INPUT_H - h) / 2 };
+        let _ = ClientToScreen(s.hwnd, &mut p);
+        RECT { left: p.x, top: p.y, right: p.x + 2, bottom: p.y + h }
+    }
+}
+
+/// 输入框的屏幕矩形。
+pub fn tsf_input_rect() -> RECT {
+    unsafe {
+        if TASKWIN.is_null() {
+            return RECT::default();
+        }
+        let s = st();
+        let mut tl = POINT { x: 20, y: TITLE_H + HEADER_H + 5 };
+        let mut br = POINT { x: WIN_W - 20, y: TITLE_H + HEADER_H + INPUT_H - 5 };
+        let _ = ClientToScreen(s.hwnd, &mut tl);
+        let _ = ClientToScreen(s.hwnd, &mut br);
+        RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
+    }
+}
+
+pub fn tsf_begin_composition() {
+    unsafe {
+        if TASKWIN.is_null() {
+            return;
+        }
+        let s = st();
+        s.composing = true;
+        s.comp_str.clear();
+        invalidate_input(s.hwnd);
+    }
+}
+
+pub fn tsf_update_composition(text: String) {
+    unsafe {
+        if TASKWIN.is_null() {
+            return;
+        }
+        let s = st();
+        s.composing = !text.is_empty();
+        s.comp_str = text;
+        let hwnd = s.hwnd;
+        invalidate_input(hwnd);
+        reset_caret(hwnd, s);
+        let _ = UpdateWindow(hwnd);
+    }
+}
+
+pub fn tsf_end_composition(committed: Option<String>) {
+    unsafe {
+        if TASKWIN.is_null() {
+            return;
+        }
+        let s = st();
+        s.composing = false;
+        s.comp_str.clear();
+        if let Some(text) = committed {
+            delete_selection(s);
+            for ch in text.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                buf_insert(&mut s.input_buffer, s.input_caret, ch);
+                s.input_caret += 1;
+            }
+            s.sel_anchor = None;
+        }
+        let hwnd = s.hwnd;
+        invalidate_input(hwnd);
+        reset_caret(hwnd, s);
+        let _ = UpdateWindow(hwnd);
+    }
+}
+
 /// 退出编辑/新建状态并清空输入框。
 fn clear_input(s: &mut TaskWinState) {
+    ime_log(&format!("CLEAR_INPUT buf={:?} comp={:?}", s.input_buffer, s.comp_str));
     s.input_buffer.clear();
     s.input_date = None;
     s.input_caret = 0;
     s.sel_anchor = None;
     s.text_dragging = false;
     s.input_priority = 0;
+    s.composing = false;
+    s.comp_str.clear();
     s.editing_id = None;
     s.input_visible = false;
 }
@@ -531,6 +720,8 @@ unsafe fn begin_edit(task: &crate::store::Task) {
     s.sel_anchor = None;
     s.text_dragging = false;
     s.input_priority = task.level();
+    s.composing = false;
+    s.comp_str.clear();
     let hwnd = s.hwnd;
     SetFocus(hwnd);
     reset_caret(hwnd, s);
@@ -767,12 +958,111 @@ unsafe extern "system" fn task_wndproc(
             LRESULT(0)
         }
         WM_SETFOCUS => {
+            crate::tsf::set_focus(true);
             reset_caret(hwnd, st());
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            stop_caret(hwnd, st());
+            crate::tsf::set_focus(false);
+            let s = st();
+            s.composing = false;
+            s.comp_str.clear();
+            stop_caret(hwnd, s);
             LRESULT(0)
+        }
+        // 组合串由输入框内嵌绘制，隐藏系统自带的组合窗口（候选框仍正常显示）
+        WM_IME_SETCONTEXT => {
+            ime_log(&format!("SETCONTEXT w={} l={:#x}", wparam.0, lparam.0 as u32));
+            let lp = LPARAM((lparam.0 as usize & !(ISC_SHOWUICOMPOSITIONWINDOW as usize)) as isize);
+            DefWindowProcW(hwnd, msg, wparam, lp)
+        }
+        WM_IME_STARTCOMPOSITION => {
+            if crate::tsf::is_active() {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let s = st();
+            s.composing = true;
+            ime_log(&format!("START visible={} comp={:?}", s.input_visible, s.comp_str));
+            // 不清空 comp_str、也不立即重绘：组字过程中输入法可能反复发此消息，
+            // 清空并强制刷新会出现「拼音闪一下又变回占位文字」
+            if s.input_visible {
+                position_ime_window(hwnd, s);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_IME_COMPOSITION => {
+            if crate::tsf::is_active() {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let s = st();
+            let flags = lparam.0 as u32;
+            let mut handled = false;     // 结果串已由我们插入
+            let mut read_comp = false;   // 成功读取到组合串
+            if s.input_visible {
+                let himc = ImmGetContext(hwnd);
+                ime_log(&format!("COMP flags={:#x} himc_invalid={} vis={}", flags, himc.is_invalid(), s.input_visible));
+                if !himc.is_invalid() {
+                    if flags & GCS_RESULTSTR.0 != 0 {
+                        if let Some(text) = ime_string(himc, GCS_RESULTSTR) {
+                            ime_log(&format!("COMP result={:?}", text));
+                            delete_selection(s);
+                            for ch in text.chars() {
+                                if ch.is_control() {
+                                    continue;
+                                }
+                                buf_insert(&mut s.input_buffer, s.input_caret, ch);
+                                s.input_caret += 1;
+                            }
+                            s.sel_anchor = None;
+                            s.comp_str.clear();
+                            handled = true;
+                        }
+                    }
+                    if flags & GCS_COMPSTR.0 != 0 && !handled {
+                        if let Some(text) = ime_string(himc, GCS_COMPSTR) {
+                            ime_log(&format!("COMP comp={:?}", text));
+                            s.comp_str = text;
+                            read_comp = true;
+                        }
+                    }
+                    let _ = ImmReleaseContext(hwnd, himc);
+                    s.composing = !s.comp_str.is_empty();
+                    ime_log(&format!("COMP after buf={:?} comp={:?} composing={}", s.input_buffer, s.comp_str, s.composing));
+                    if s.input_visible {
+                        position_ime_window(hwnd, s);
+                        invalidate_input(hwnd);
+                        reset_caret(hwnd, s);
+                        let _ = UpdateWindow(hwnd);
+                    }
+                }
+            }
+            if handled {
+                // 结果串已由我们插入，不能再交给 DefWindowProc，否则会重复生成 WM_CHAR
+                LRESULT(0)
+            } else {
+                // 只有「完全没读到组合串」时才清状态（避免组字标记卡住）；
+                // 读到组合串后不能清，否则内嵌拼音刚画出来就被抹掉
+                if !read_comp {
+                    s.composing = false;
+                    s.comp_str.clear();
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_IME_ENDCOMPOSITION => {
+            if crate::tsf::is_active() {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let s = st();
+            ime_log(&format!("END buf={:?} comp={:?}", s.input_buffer, s.comp_str));
+            s.composing = false;
+            s.comp_str.clear();
+            if s.input_visible {
+                invalidate_input(hwnd);
+                reset_caret(hwnd, s);
+                let _ = UpdateWindow(hwnd);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_CARET {
@@ -1094,6 +1384,15 @@ unsafe extern "system" fn task_wndproc(
         WM_CHAR => {
             let s = st();
             if s.input_visible {
+                ime_log(&format!("CHAR code={} ({:#x}) composing={} comp={:?} buf={:?}",
+                    wparam.0, wparam.0, s.composing, s.comp_str, s.input_buffer));
+                // 只有在真正拿到输入法组合串（可内嵌显示）时才屏蔽直接字符；
+                // 部分输入法（如微软拼音的 IMM 兼容模式）不会给组合串，而是把
+                // 拼音字母直接作为 WM_CHAR 发过来，此时必须照常写入输入框，
+                // 否则拼音就只剩下输入法自己的悬浮候选条，输入框里什么都看不到
+                if s.composing && !s.comp_str.is_empty() {
+                    return LRESULT(0);
+                }
                 let c = wparam.0 as u32;
                 match c {
                     13 => {
@@ -1173,6 +1472,28 @@ unsafe fn paint(hwnd: HWND) {
     // DIB 与 DC 在 create() 时创建并复用，这里只清空重绘，避免每帧分配
     let bits = s.dib_bits;
     let mem = s.mem_dc;
+    let frame_bytes = (WIN_W * WIN_H * 4) as usize;
+
+    // 打字 / 光标闪烁只脏输入框那一行：直接复用静态层缓存，只重画输入行。
+    // 之前每次按键都整窗重绘（逐像素卡片 + 圆角 alpha），输入法快速连打时
+    // 消息排队，这正是拼音字母显示滞后的根因之一。
+    let dirty = ps.rcPaint;
+    let row_top = TITLE_H + HEADER_H;
+    let only_input = s.cache_valid
+        && s.input_visible
+        && dirty.top >= row_top
+        && dirty.bottom <= row_top + INPUT_H
+        && dirty.left >= 0
+        && dirty.right <= WIN_W;
+    if only_input {
+        std::ptr::copy_nonoverlapping(s.cache_bits as *const u8, bits as *mut u8, frame_bytes);
+        draw_input_row(hwnd, mem, bits as *mut u32, s);
+        // GDI 文字会把 alpha 写成 0，分层窗口下必须补回不透明
+        force_opaque(bits as *mut u32, row_top, row_top + INPUT_H);
+        push_layered(hwnd, mem);
+        EndPaint(hwnd, &ps);
+        return;
+    }
 
     let full = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
     let bg = CreateSolidBrush(rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2));
@@ -1198,97 +1519,9 @@ unsafe fn paint(hwnd: HWND) {
     let img_rc = RECT { left: add_rc.left + pad, top: add_rc.top + pad, right: add_rc.right - pad, bottom: add_rc.bottom - pad };
     gdi::blit_bgra(mem, img_rc, crate::emoji::PLUS_EMOJI, crate::emoji::PLUS_EMOJI_W, crate::emoji::PLUS_EMOJI_H);
 
-    // 输入框
+    // 输入框（含输入法组合串，属于随打字变化的内容，单独绘制）
     if s.input_visible {
-        let in_y = TITLE_H + HEADER_H;
-        let in_rc = RECT { left: 20, top: in_y + 5, right: WIN_W - 20, bottom: in_y + INPUT_H - 5 };
-        gdi::round_rect_aa(bits as *mut u32, WIN_W, full, in_rc, 10.0,
-            rgb(C_CARD.0, C_CARD.1, C_CARD.2), rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), 1.0);
-        let text = if s.input_buffer.is_empty() { "输入新任务..." } else { &s.input_buffer };
-        let color = if s.input_buffer.is_empty() { rgb(150, 150, 150) } else { rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2) };
-        let chip = chip_rect(s);
-        let prio = prio_chip_rect(s);
-        let txt_rc = RECT { left: 20 + 12, top: in_y + 5, right: prio.left - 8, bottom: in_y + INPUT_H - 5 };
-
-        // 选区高亮（铺在文字下方）
-        if let Some((a, b)) = sel_range(s) {
-            let old_font = SelectObject(mem, s.font_item);
-            let mut sz_a = SIZE::default();
-            let prefix_a: String = s.input_buffer.chars().take(a).collect();
-            if !prefix_a.is_empty() {
-                let wa: Vec<u16> = prefix_a.encode_utf16().collect();
-                GetTextExtentPoint32W(mem, &wa, &mut sz_a);
-            }
-            let mut sz_b = SIZE::default();
-            let prefix_b: String = s.input_buffer.chars().take(b).collect();
-            if !prefix_b.is_empty() {
-                let wb: Vec<u16> = prefix_b.encode_utf16().collect();
-                GetTextExtentPoint32W(mem, &wb, &mut sz_b);
-            }
-            SelectObject(mem, old_font);
-            let x0 = (20 + 12 + sz_a.cx).clamp(txt_rc.left, txt_rc.right);
-            let x1 = (20 + 12 + sz_b.cx).clamp(txt_rc.left, txt_rc.right);
-            let hl = RECT {
-                left: x0.min(x1),
-                top: in_y + 8,
-                right: x0.max(x1),
-                bottom: in_y + INPUT_H - 8,
-            };
-            let brush = CreateSolidBrush(rgb(214, 209, 245));
-            FillRect(mem, &hl, brush);
-            DeleteObject(brush);
-        }
-
-        gdi::draw_text(mem, text, txt_rc, color,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, s.font_item);
-
-        // 日期胶囊：未选日期时显示「选择日期」，已选时显示 26-11-08
-        let (chip_border, chip_text_color) = if s.input_date.is_some() {
-            (rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2))
-        } else {
-            (rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2), rgb(150, 150, 150))
-        };
-        gdi::round_rect_aa(bits as *mut u32, WIN_W, full, chip, 9.0,
-            rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2), chip_border, 1.0);
-        let label = match &s.input_date {
-            Some(d) => short_date(d),
-            None => "选择日期".to_string(),
-        };
-        gdi::draw_text(mem, &label, chip, chip_text_color,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE, s.font_date);
-
-        // 重要性按钮：0 默认（灰）、1 重要（黄）、2 非常重要（红），点击循环切换
-        let (prio_border, prio_text) = match s.input_priority {
-            1 => (C_PRIO_1, C_PRIO_1),
-            2 => (C_PRIO_2, C_PRIO_2),
-            _ => (C_BORDER, (150, 150, 150)),
-        };
-        gdi::round_rect_aa(bits as *mut u32, WIN_W, full, prio, 9.0,
-            rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2),
-            rgb(prio_border.0, prio_border.1, prio_border.2), 1.0);
-        let bang = RECT { left: prio.left, top: prio.top + 3, right: prio.right, bottom: prio.bottom - 3 };
-        gdi::draw_bang_aa(bits as *mut u32, WIN_W, full, bang,
-            rgb(prio_text.0, prio_text.1, prio_text.2));
-
-        // 自绘插入光标（1px 竖线，闪烁节奏与系统一致）
-        if s.caret_on && caret_active(hwnd, s) {
-            let mut sz = SIZE::default();
-            let old_font = SelectObject(mem, s.font_item);
-            let prefix: String = s.input_buffer.chars().take(s.input_caret).collect();
-            let wide: Vec<u16> = prefix.encode_utf16().collect();
-            if !wide.is_empty() {
-                GetTextExtentPoint32W(mem, &wide, &mut sz);
-            }
-            SelectObject(mem, old_font);
-            let ch = if sz.cy > 0 { sz.cy } else { 20 };
-            let left = 20 + 12;
-            let x = (left + sz.cx).clamp(left, txt_rc.right - 1);
-            let cy = TITLE_H + HEADER_H;
-            let caret_rc = RECT { left: x, top: cy + (INPUT_H - ch) / 2, right: x + 1, bottom: cy + (INPUT_H - ch) / 2 + ch };
-            let brush = CreateSolidBrush(rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2));
-            FillRect(mem, &caret_rc, brush);
-            DeleteObject(brush);
-        }
+        draw_input_row(hwnd, mem, bits as *mut u32, s);
     }
 
     // 任务列表（裁剪到列表区，支持滚轮滚动）
@@ -1321,6 +1554,27 @@ unsafe fn paint(hwnd: HWND) {
 
     gdi::round_corner_alpha(bits as *mut u32, WIN_W, WIN_H, CORNER_R);
 
+    // 缓存整帧成品；快速路径会在这块缓存上重绘输入行
+    std::ptr::copy_nonoverlapping(bits as *const u8, s.cache_bits as *mut u8, frame_bytes);
+    s.cache_valid = true;
+
+    push_layered(hwnd, mem);
+
+    EndPaint(hwnd, &ps);
+}
+
+/// 把整帧 alpha 强制为不透明（只处理指定行区间）。
+/// GDI 绘制文字时会把像素 alpha 写成 0，分层窗口下会变成透明，必须补回。
+unsafe fn force_opaque(px: *mut u32, y0: i32, y1: i32) {
+    for y in y0.max(0)..y1.min(WIN_H) {
+        for x in 0..WIN_W {
+            *px.add((y * WIN_W + x) as usize) |= 0xFF00_0000;
+        }
+    }
+}
+
+/// 用 UpdateLayeredWindow 把离屏位图推送到分层窗口。
+unsafe fn push_layered(hwnd: HWND, mem: HDC) {
     let mut rc = RECT::default();
     let _ = GetWindowRect(hwnd, &mut rc);
     let pt_dst = POINT { x: rc.left, y: rc.top };
@@ -1343,8 +1597,118 @@ unsafe fn paint(hwnd: HWND) {
         Some(&blend),
         ULW_ALPHA,
     );
+}
 
-    EndPaint(hwnd, &ps);
+/// 绘制输入行：输入框、日期胶囊、重要性按钮、文本（含输入法组合串）与插入光标。
+unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &TaskWinState) {
+    let full = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
+    let in_y = TITLE_H + HEADER_H;
+    let in_rc = RECT { left: 20, top: in_y + 5, right: WIN_W - 20, bottom: in_y + INPUT_H - 5 };
+    gdi::round_rect_aa(px, WIN_W, full, in_rc, 10.0,
+        rgb(C_CARD.0, C_CARD.1, C_CARD.2), rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), 1.0);
+
+    let chip = chip_rect(s);
+    let prio = prio_chip_rect(s);
+    let txt_rc = RECT { left: 20 + 12, top: in_y + 5, right: prio.left - 8, bottom: in_y + INPUT_H - 5 };
+    let empty = s.input_buffer.is_empty() && s.comp_str.is_empty();
+
+    // 选区高亮（铺在文字下方）
+    if let Some((a, b)) = sel_range(s) {
+        let prefix_a: String = s.input_buffer.chars().take(a).collect();
+        let prefix_b: String = s.input_buffer.chars().take(b).collect();
+        let wa = text_w(hdc, s.font_item, &prefix_a);
+        let wb = text_w(hdc, s.font_item, &prefix_b);
+        let x0 = (txt_rc.left + wa).clamp(txt_rc.left, txt_rc.right);
+        let x1 = (txt_rc.left + wb).clamp(txt_rc.left, txt_rc.right);
+        let hl = RECT {
+            left: x0.min(x1),
+            top: in_y + 8,
+            right: x0.max(x1),
+            bottom: in_y + INPUT_H - 8,
+        };
+        let brush = CreateSolidBrush(rgb(214, 209, 245));
+        FillRect(hdc, &hl, brush);
+        DeleteObject(brush);
+    }
+
+    if empty {
+        gdi::draw_text(hdc, "输入新任务...", txt_rc, rgb(150, 150, 150),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, s.font_item);
+    } else if s.composing && !s.comp_str.is_empty() {
+        // 组字中：前缀 + 组合串（紫色 + 下划线）+ 后缀，让拼音立刻显示在输入框内
+        let prefix: String = s.input_buffer.chars().take(s.input_caret).collect();
+        let suffix: String = s.input_buffer.chars().skip(s.input_caret).collect();
+        let (_, line_h) = text_extent(hdc, s.font_item, "");
+        let y = txt_rc.top + (txt_rc.bottom - txt_rc.top - line_h) / 2;
+        let saved = SaveDC(hdc);
+        IntersectClipRect(hdc, txt_rc.left, txt_rc.top, txt_rc.right, txt_rc.bottom);
+        let mut x = txt_rc.left;
+        if !prefix.is_empty() {
+            gdi::text_out(hdc, &prefix, x, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
+            x += text_w(hdc, s.font_item, &prefix);
+        }
+        let comp_w = text_w(hdc, s.font_item, &s.comp_str);
+        gdi::text_out(hdc, &s.comp_str, x, y, rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), s.font_item);
+        let brush = CreateSolidBrush(rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2));
+        let ul = RECT { left: x, top: y + line_h - 2, right: x + comp_w, bottom: y + line_h - 1 };
+        FillRect(hdc, &ul, brush);
+        DeleteObject(brush);
+        x += comp_w;
+        if !suffix.is_empty() {
+            gdi::text_out(hdc, &suffix, x, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
+        }
+        RestoreDC(hdc, saved);
+    } else {
+        gdi::draw_text(hdc, &s.input_buffer, txt_rc, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, s.font_item);
+    }
+
+    // 日期胶囊：未选日期时显示「选择日期」，已选时显示 26-11-08
+    let (chip_border, chip_text_color) = if s.input_date.is_some() {
+        (rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2))
+    } else {
+        (rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2), rgb(150, 150, 150))
+    };
+    gdi::round_rect_aa(px, WIN_W, full, chip, 9.0,
+        rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2), chip_border, 1.0);
+    let label = match &s.input_date {
+        Some(d) => short_date(d),
+        None => "选择日期".to_string(),
+    };
+    gdi::draw_text(hdc, &label, chip, chip_text_color,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE, s.font_date);
+
+    // 重要性按钮：0 默认（灰）、1 重要（黄）、2 非常重要（红），点击循环切换
+    let (prio_border, prio_text) = match s.input_priority {
+        1 => (C_PRIO_1, C_PRIO_1),
+        2 => (C_PRIO_2, C_PRIO_2),
+        _ => (C_BORDER, (150, 150, 150)),
+    };
+    gdi::round_rect_aa(px, WIN_W, full, prio, 9.0,
+        rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2),
+        rgb(prio_border.0, prio_border.1, prio_border.2), 1.0);
+    let bang = RECT { left: prio.left, top: prio.top + 3, right: prio.right, bottom: prio.bottom - 3 };
+    gdi::draw_bang_aa(px, WIN_W, full, bang, rgb(prio_text.0, prio_text.1, prio_text.2));
+
+    // 自绘插入光标（组字时停在组合串末尾）
+    if s.caret_on && caret_active(hwnd, s) {
+        let prefix: String = s.input_buffer.chars().take(s.input_caret).collect();
+        let mut x = txt_rc.left + text_w(hdc, s.font_item, &prefix);
+        if s.composing {
+            x += text_w(hdc, s.font_item, &s.comp_str);
+        }
+        x = x.clamp(txt_rc.left, txt_rc.right - 1);
+        let (_, line_h) = text_extent(hdc, s.font_item, "");
+        let caret_rc = RECT {
+            left: x,
+            top: in_y + (INPUT_H - line_h) / 2,
+            right: x + 1,
+            bottom: in_y + (INPUT_H - line_h) / 2 + line_h,
+        };
+        let brush = CreateSolidBrush(rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2));
+        FillRect(hdc, &caret_rc, brush);
+        DeleteObject(brush);
+    }
 }
 
 unsafe fn draw_card(

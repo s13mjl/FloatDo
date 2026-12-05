@@ -11,6 +11,7 @@ mod gdi;
 mod store;
 mod taskwin;
 mod tray;
+mod tsf;
 
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
