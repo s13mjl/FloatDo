@@ -649,7 +649,11 @@ pub fn tsf_begin_composition() {
         let s = st();
         s.composing = true;
         s.comp_str.clear();
-        invalidate_input(s.hwnd);
+        // 组字开始就用拼音替换选中的文本，避免旧文字与新拼音叠在一起
+        delete_selection(s);
+        let hwnd = s.hwnd;
+        invalidate_input(hwnd);
+        let _ = UpdateWindow(hwnd);
     }
 }
 
@@ -982,7 +986,13 @@ unsafe extern "system" fn task_wndproc(
             }
             let s = st();
             s.composing = true;
+            // 组字开始就删除选中的文本（与普通编辑框一致）
+            delete_selection(s);
             ime_log(&format!("START visible={} comp={:?}", s.input_visible, s.comp_str));
+            if s.input_visible {
+                invalidate_input(hwnd);
+                let _ = UpdateWindow(hwnd);
+            }
             // 不清空 comp_str、也不立即重绘：组字过程中输入法可能反复发此消息，
             // 清空并强制刷新会出现「拼音闪一下又变回占位文字」
             if s.input_visible {
