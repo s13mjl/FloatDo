@@ -18,8 +18,8 @@ use windows::Win32::UI::Input::Ime::{
     ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_C, VK_CONTROL, VK_DELETE,
-    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_V, VK_X, VK_Y, VK_Z,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
+    VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_V, VK_X, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{w, PCWSTR};
@@ -105,6 +105,17 @@ pub struct TaskWinState {
     pub comp_str: String,
     /// 正在编辑的任务 id；None 表示输入框用于新建任务。
     pub editing_id: Option<String>,
+    /// 输入缓冲每个字符边界的累计宽度（逻辑像素，长度 = 字符数 + 1）。
+    /// 只在文本变化时重算一次，绘制、命中与 IME 定位全部复用。
+    pub input_widths: Vec<i32>,
+    /// 输入框水平滚动偏移（逻辑像素）。
+    pub input_scroll_x: i32,
+    /// 输入缓冲撤销 / 重做栈：(文本, 光标位置)。
+    pub input_undo: Vec<(String, usize)>,
+    pub input_redo: Vec<(String, usize)>,
+    /// 双击选词用的上一次点击时间与位置。
+    pub last_click_at: Option<std::time::Instant>,
+    pub last_click_pt: POINT,
     pub drag_off: POINT,
     pub dragging: bool,
     pub font_title: HFONT,
@@ -246,6 +257,12 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             composing: false,
             comp_str: String::new(),
             editing_id: None,
+            input_widths: vec![0],
+            input_scroll_x: 0,
+            input_undo: Vec::new(),
+            input_redo: Vec::new(),
+            last_click_at: None,
+            last_click_pt: POINT::default(),
             drag_off: POINT::default(),
             dragging: false,
             font_title,
@@ -551,45 +568,211 @@ fn sel_range(s: &TaskWinState) -> Option<(usize, usize)> {
     }
 }
 
+/// 输入框文本区矩形（逻辑坐标，与绘制 / 命中共用同一份布局）。
+fn input_text_rect(s: &TaskWinState) -> RECT {
+    let in_y = TITLE_H + HEADER_H;
+    let prio = prio_chip_rect(s);
+    RECT {
+        left: 20 + 12,
+        top: in_y + 5,
+        right: prio.left - 8,
+        bottom: in_y + INPUT_H - 5,
+    }
+}
+
+/// 测量输入缓冲每个字符边界的前缀宽度（逻辑像素），返回长度 = 字符数 + 1 的数组。
+/// 仅在文本变化时调用一次，O(n) 次 GDI 测量；拖选 / 光标定位 / 绘制都查表。
+unsafe fn measure_input_widths(s: &TaskWinState) -> Vec<i32> {
+    let hdc = s.mem_dc;
+    let old = SelectObject(hdc, s.font_item);
+    let mut widths = Vec::with_capacity(s.input_buffer.chars().count() + 1);
+    widths.push(0);
+    let mut prefix = String::new();
+    for ch in s.input_buffer.chars() {
+        prefix.push(ch);
+        let mut sz = SIZE::default();
+        let wide: Vec<u16> = prefix.encode_utf16().collect();
+        GetTextExtentPoint32W(hdc, &wide, &mut sz);
+        widths.push(sz.cx.max(0));
+    }
+    SelectObject(hdc, old);
+    widths
+}
+
+/// 文本变化后刷新前缀宽度缓存。
+unsafe fn refresh_input_widths(s: &mut TaskWinState) {
+    let widths = measure_input_widths(s);
+    s.input_widths = widths;
+}
+
+/// 第 idx 个字符边界的前缀宽度（越界按文本总宽处理）。
+fn width_at(s: &TaskWinState, idx: usize) -> i32 {
+    let i = idx.min(buf_char_count(&s.input_buffer));
+    s.input_widths.get(i).copied().unwrap_or(0)
+}
+
+/// 当前组字串宽度（未组字时为 0）。
+unsafe fn comp_width(s: &TaskWinState) -> i32 {
+    if s.composing && !s.comp_str.is_empty() {
+        text_w(s.mem_dc, s.font_item, &s.comp_str)
+    } else {
+        0
+    }
+}
+
+/// 根据光标位置调整水平滚动偏移，保证光标（含组字串末尾）始终落在可见文本区内。
+fn update_input_scroll(s: &mut TaskWinState) {
+    let txt = input_text_rect(s);
+    let visible = (txt.right - txt.left).max(1);
+    let comp_w = unsafe { comp_width(s) };
+    let caret_x = width_at(s, s.input_caret) + comp_w;
+    let total = width_at(s, buf_char_count(&s.input_buffer)) + comp_w;
+    let max_scroll = (total - visible + 2).max(0);
+    let mut scroll = s.input_scroll_x.clamp(0, max_scroll);
+    if caret_x - scroll > visible - 2 {
+        scroll = caret_x - visible + 2;
+    }
+    if caret_x - scroll < 0 {
+        scroll = caret_x;
+    }
+    s.input_scroll_x = scroll.clamp(0, max_scroll);
+}
+
+const MAX_INPUT_HISTORY: usize = 100;
+
+/// 修改输入缓冲前记录快照，供输入框内 Ctrl+Z / Ctrl+Y 使用。
+fn input_record(s: &mut TaskWinState) {
+    s.input_undo.push((s.input_buffer.clone(), s.input_caret));
+    if s.input_undo.len() > MAX_INPUT_HISTORY {
+        s.input_undo.remove(0);
+    }
+    s.input_redo.clear();
+}
+
+fn input_clear_history(s: &mut TaskWinState) {
+    s.input_undo.clear();
+    s.input_redo.clear();
+}
+
+/// 输入框内撤销；返回是否恢复了快照。
+unsafe fn input_undo_step(s: &mut TaskWinState) -> bool {
+    if let Some((text, caret)) = s.input_undo.pop() {
+        let current = std::mem::replace(&mut s.input_buffer, text);
+        s.input_redo.push((current, s.input_caret));
+        s.input_caret = caret.min(buf_char_count(&s.input_buffer));
+        s.sel_anchor = None;
+        s.composing = false;
+        s.comp_str.clear();
+        refresh_input_widths(s);
+        return true;
+    }
+    false
+}
+
+/// 输入框内重做；返回是否恢复了快照。
+unsafe fn input_redo_step(s: &mut TaskWinState) -> bool {
+    if let Some((text, caret)) = s.input_redo.pop() {
+        let current = std::mem::replace(&mut s.input_buffer, text);
+        s.input_undo.push((current, s.input_caret));
+        s.input_caret = caret.min(buf_char_count(&s.input_buffer));
+        s.sel_anchor = None;
+        s.composing = false;
+        s.comp_str.clear();
+        refresh_input_widths(s);
+        return true;
+    }
+    false
+}
+
+/// Ctrl+Backspace 按词删除时，光标前一个词的起始字符位置。
+fn word_boundary_before(buf: &str, char_idx: usize) -> usize {
+    let chars: Vec<char> = buf.chars().take(char_idx).collect();
+    let mut i = chars.len();
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    while i > 0 && !chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
+/// 双击选词：返回 char_idx 所在单词（字母数字 / 下划线 / 汉字连续段）的字符范围。
+fn word_range_at(buf: &str, char_idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = buf.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    if char_idx >= chars.len() {
+        return (chars.len(), chars.len());
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    if !is_word(chars[char_idx]) {
+        return (char_idx, char_idx + 1);
+    }
+    let mut a = char_idx;
+    while a > 0 && is_word(chars[a - 1]) {
+        a -= 1;
+    }
+    let mut b = char_idx + 1;
+    while b < chars.len() && is_word(chars[b]) {
+        b += 1;
+    }
+    (a, b)
+}
+
 /// 有选区时删除选区内容（光标落到选区起点）。
-fn delete_selection(s: &mut TaskWinState) -> bool {
+unsafe fn delete_selection(s: &mut TaskWinState) -> bool {
     if let Some((a, b)) = sel_range(s) {
         let start = buf_byte_index(&s.input_buffer, a);
         let end = buf_byte_index(&s.input_buffer, b);
         s.input_buffer.replace_range(start..end, "");
         s.input_caret = a;
         s.sel_anchor = None;
+        refresh_input_widths(s);
         return true;
     }
     false
 }
 
 /// 把输入框内的鼠标 x 坐标（逻辑像素）换算成最接近的字符位置。
+/// 使用缓存的字符宽度表做二分查找，拖选时 O(log n)，不再每次鼠标事件都 O(n²) 量文本。
 unsafe fn caret_from_x(s: &TaskWinState, x: i32) -> usize {
-    let left = 20 + 12;
-    // 使用带 DPI 映射的离屏 DC 度量：返回逻辑单位，和布局坐标一致
-    let hdc = s.mem_dc;
-    let old = SelectObject(hdc, s.font_item);
-    let total = buf_char_count(&s.input_buffer);
-    let mut prev_w = 0;
-    let mut result = total;
-    let mut prefix = String::new();
-    let mut idx = 0;
-    for ch in s.input_buffer.chars() {
-        prefix.push(ch);
-        idx += 1;
-        let mut sz = SIZE::default();
-        let wide: Vec<u16> = prefix.encode_utf16().collect();
-        GetTextExtentPoint32W(hdc, &wide, &mut sz);
-        let w = sz.cx;
-        if x < left + prev_w + (w - prev_w) / 2 {
-            result = idx - 1;
-            break;
-        }
-        prev_w = w;
+    let txt = input_text_rect(s);
+    let local = x - txt.left + s.input_scroll_x;
+    if local <= 0 {
+        return 0;
     }
-    SelectObject(hdc, old);
-    result
+    let n = buf_char_count(&s.input_buffer);
+    let fallback;
+    let widths: &[i32] = if s.input_widths.len() == n + 1 {
+        &s.input_widths
+    } else {
+        fallback = measure_input_widths(s);
+        &fallback
+    };
+    if local >= widths[n] {
+        return n;
+    }
+    // 找到最后一个宽度 <= local 的字符边界
+    let mut lo = 0usize;
+    let mut hi = n;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if widths[mid] <= local {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo < n {
+        let left_w = widths[lo];
+        let right_w = widths[lo + 1];
+        if local - left_w > right_w - local {
+            return lo + 1;
+        }
+    }
+    lo
 }
 
 /// 剪切板文本格式（CF_UNICODETEXT）。
@@ -720,11 +903,9 @@ unsafe fn position_ime_window(hwnd: HWND, s: &TaskWinState) {
     if himc.is_invalid() {
         return;
     }
-    let prefix: String = s.input_buffer.chars().take(s.input_caret).collect();
-    let x = (20 + 12) as f32 * s.scale
-        + (text_w(s.mem_dc, s.font_item, &prefix) + text_w(s.mem_dc, s.font_item, &s.comp_str))
-            as f32
-            * s.scale;
+    let comp_w = text_w(s.mem_dc, s.font_item, &s.comp_str);
+    let caret_x = width_at(s, s.input_caret) - s.input_scroll_x + comp_w;
+    let x = (20 + 12) as f32 * s.scale + caret_x as f32 * s.scale;
     let y = (TITLE_H + HEADER_H + INPUT_H - 12) as f32 * s.scale;
     let cf = COMPOSITIONFORM {
         dwStyle: CFS_POINT,
@@ -747,9 +928,12 @@ pub fn tsf_caret_rect() -> RECT {
             return RECT { left: 0, top: 0, right: 1, bottom: 1 };
         }
         let s = st();
-        let prefix: String = s.input_buffer.chars().take(s.input_caret).collect();
-        let x = 20 + 12 + text_w(s.mem_dc, s.font_item, &prefix)
-            + text_w(s.mem_dc, s.font_item, &s.comp_str);
+        let comp_w = if s.comp_str.is_empty() {
+            0
+        } else {
+            text_w(s.mem_dc, s.font_item, &s.comp_str)
+        };
+        let x = 20 + 12 + width_at(s, s.input_caret) - s.input_scroll_x + comp_w;
         let (_, h) = text_extent(s.mem_dc, s.font_item, "");
         // 逻辑坐标 → 物理客户区坐标，再换算到屏幕
         let mut p = POINT {
@@ -797,6 +981,9 @@ pub fn tsf_begin_composition() {
         s.composing = true;
         s.comp_str.clear();
         // 组字开始就用拼音替换选中的文本，避免旧文字与新拼音叠在一起
+        if sel_range(s).is_some() {
+            input_record(s);
+        }
         delete_selection(s);
         let hwnd = s.hwnd;
         invalidate_input(hwnd);
@@ -828,6 +1015,7 @@ pub fn tsf_end_composition(committed: Option<String>) {
         s.composing = false;
         s.comp_str.clear();
         if let Some(text) = committed {
+            input_record(s);
             delete_selection(s);
             for ch in text.chars() {
                 if ch.is_control() {
@@ -837,6 +1025,7 @@ pub fn tsf_end_composition(committed: Option<String>) {
                 s.input_caret += 1;
             }
             s.sel_anchor = None;
+            refresh_input_widths(s);
         }
         let hwnd = s.hwnd;
         invalidate_input(hwnd);
@@ -870,6 +1059,10 @@ fn clear_input(s: &mut TaskWinState) {
         s.comp_str.chars().count()
     ));
     s.input_buffer.clear();
+    s.input_widths = vec![0];
+    s.input_scroll_x = 0;
+    input_clear_history(s);
+    s.last_click_at = None;
     s.input_date = None;
     s.input_caret = 0;
     s.sel_anchor = None;
@@ -889,6 +1082,9 @@ unsafe fn begin_edit(task: &crate::store::Task) {
     s.input_buffer = task.title.clone();
     s.input_date = task.due_date.clone();
     s.input_caret = buf_char_count(&s.input_buffer);
+    s.input_scroll_x = 0;
+    input_clear_history(s);
+    refresh_input_widths(s);
     s.sel_anchor = None;
     s.text_dragging = false;
     s.input_priority = task.level();
@@ -1101,6 +1297,7 @@ unsafe fn caret_active(hwnd: HWND, s: &TaskWinState) -> bool {
 
 /// 让插入光标立即可见并重启闪烁计时（打字时保持常亮）。
 unsafe fn reset_caret(hwnd: HWND, s: &mut TaskWinState) {
+    update_input_scroll(s);
     if !caret_active(hwnd, s) {
         stop_caret(hwnd, s);
         return;
@@ -1227,6 +1424,7 @@ unsafe extern "system" fn task_wndproc(
                     if flags & GCS_RESULTSTR.0 != 0 {
                         if let Some(text) = ime_string(himc, GCS_RESULTSTR) {
                             ime_log(&format!("COMP result_len={}", text.chars().count()));
+                            input_record(s);
                             delete_selection(s);
                             for ch in text.chars() {
                                 if ch.is_control() {
@@ -1237,6 +1435,7 @@ unsafe extern "system" fn task_wndproc(
                             }
                             s.sel_anchor = None;
                             s.comp_str.clear();
+                            refresh_input_widths(s);
                             handled = true;
                         }
                     }
@@ -1338,10 +1537,27 @@ unsafe extern "system" fn task_wndproc(
                 } else {
                     SetFocus(hwnd);
                     let caret = caret_from_x(s, p.x);
-                    s.input_caret = caret;
-                    s.sel_anchor = Some(caret);
-                    s.text_dragging = true;
-                    SetCapture(hwnd);
+                    let now = std::time::Instant::now();
+                    let is_double = s.last_click_at.map_or(false, |t| {
+                        now.duration_since(t) < std::time::Duration::from_millis(400)
+                            && s.last_click_pt.x == p.x
+                            && s.last_click_pt.y == p.y
+                    });
+                    if is_double && !s.input_buffer.is_empty() {
+                        // 双击选词：选中点击位置所在的完整单词
+                        let (a, b) = word_range_at(&s.input_buffer, caret);
+                        s.input_caret = b;
+                        s.sel_anchor = Some(a);
+                        s.text_dragging = false;
+                        s.last_click_at = None;
+                    } else {
+                        s.input_caret = caret;
+                        s.sel_anchor = Some(caret);
+                        s.text_dragging = true;
+                        SetCapture(hwnd);
+                        s.last_click_at = Some(now);
+                        s.last_click_pt = p;
+                    }
                     reset_caret(hwnd, s);
                 }
                 return LRESULT(0);
@@ -1533,10 +1749,21 @@ unsafe extern "system" fn task_wndproc(
             let vk = wparam.0 as u16;
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-            // 任务撤销 / 重做：Ctrl+Z、Ctrl+Y、Ctrl+Shift+Z
-            // 输入框打开时让位给文本编辑，避免与正在编辑的内容冲突
-            if !s.input_visible && ctrl && (vk == VK_Z.0 || vk == VK_Y.0) {
+            // Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z：输入框打开时作用于文本缓冲自身，否则撤销 / 重做任务
+            if ctrl && (vk == VK_Z.0 || vk == VK_Y.0) {
                 let is_undo = vk == VK_Z.0 && !shift;
+                if s.input_visible {
+                    let changed = if is_undo {
+                        input_undo_step(s)
+                    } else {
+                        input_redo_step(s)
+                    };
+                    if changed {
+                        invalidate_input(hwnd);
+                        reset_caret(hwnd, s);
+                    }
+                    return LRESULT(0);
+                }
                 let changed = {
                     let mut store = s.store.lock().unwrap();
                     if is_undo { store.undo() } else { store.redo() }
@@ -1576,17 +1803,39 @@ unsafe extern "system" fn task_wndproc(
                 } else if vk == VK_END.0 {
                     s.input_caret = len;
                     moved = true;
-                } else if vk == VK_DELETE.0 {
-                    if !delete_selection(s) {
-                        buf_remove_at(&mut s.input_buffer, s.input_caret);
+                } else if ctrl && vk == VK_BACK.0 {
+                    // Ctrl+Backspace 按词删除
+                    if sel_range(s).is_some() {
+                        input_record(s);
+                        delete_selection(s);
+                        handled = true;
+                    } else if s.input_caret > 0 {
+                        input_record(s);
+                        let start = word_boundary_before(&s.input_buffer, s.input_caret);
+                        let b0 = buf_byte_index(&s.input_buffer, start);
+                        let b1 = buf_byte_index(&s.input_buffer, s.input_caret);
+                        s.input_buffer.replace_range(b0..b1, "");
+                        s.input_caret = start;
+                        s.sel_anchor = None;
+                        refresh_input_widths(s);
+                        handled = true;
                     }
-                    s.sel_anchor = None;
+                } else if vk == VK_DELETE.0 {
+                    if sel_range(s).is_some() || s.input_caret < len {
+                        input_record(s);
+                        if !delete_selection(s) {
+                            buf_remove_at(&mut s.input_buffer, s.input_caret);
+                            refresh_input_widths(s);
+                        }
+                        s.sel_anchor = None;
+                    }
                     handled = true;
                 } else if ctrl && (vk == VK_C.0 || vk == VK_X.0 || vk == VK_V.0) {
                     // 复制 / 剪切 / 粘贴
                     if vk == VK_V.0 {
                         if let Some(text) = clipboard_get_text() {
                             let cleaned = text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " ");
+                            input_record(s);
                             delete_selection(s);
                             for ch in cleaned.chars() {
                                 if ch.is_control() {
@@ -1596,10 +1845,12 @@ unsafe extern "system" fn task_wndproc(
                                 s.input_caret += 1;
                             }
                             s.sel_anchor = None;
+                            refresh_input_widths(s);
                         }
                     } else if let Some((a, b)) = sel_range(s) {
                         let text: String = s.input_buffer.chars().skip(a).take(b - a).collect();
                         if clipboard_set_text(&text) && vk == VK_X.0 {
+                            input_record(s);
                             delete_selection(s);
                             s.sel_anchor = None;
                         }
@@ -1676,9 +1927,13 @@ unsafe extern "system" fn task_wndproc(
                         reset_caret(hwnd, s);
                     }
                     8 => {
+                        if sel_range(s).is_some() || s.input_caret > 0 {
+                            input_record(s);
+                        }
                         if !delete_selection(s) && s.input_caret > 0 {
                             buf_remove_before(&mut s.input_buffer, s.input_caret);
                             s.input_caret -= 1;
+                            refresh_input_widths(s);
                         }
                         s.sel_anchor = None;
                         invalidate_input(hwnd);
@@ -1692,10 +1947,12 @@ unsafe extern "system" fn task_wndproc(
                     _ => {
                         if let Some(ch) = char::from_u32(c) {
                             if !ch.is_control() {
+                                input_record(s);
                                 delete_selection(s);
                                 buf_insert(&mut s.input_buffer, s.input_caret, ch);
                                 s.input_caret += 1;
                                 s.sel_anchor = None;
+                                refresh_input_widths(s);
                                 invalidate_input(hwnd);
                                 reset_caret(hwnd, s);
                             }
@@ -1878,7 +2135,8 @@ unsafe fn push_layered(hwnd: HWND, mem: HDC, w: i32, h: i32) {
 }
 
 /// 绘制输入行：输入框、日期胶囊、重要性按钮、文本（含输入法组合串）与插入光标。
-unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &TaskWinState) {
+unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &mut TaskWinState) {
+    update_input_scroll(s);
     let full = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
     let stride = s.phys_w();
     let scale = s.scale;
@@ -1889,17 +2147,16 @@ unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &TaskWinState) {
 
     let chip = chip_rect(s);
     let prio = prio_chip_rect(s);
-    let txt_rc = RECT { left: 20 + 12, top: in_y + 5, right: prio.left - 8, bottom: in_y + INPUT_H - 5 };
+    let txt_rc = input_text_rect(s);
+    let scroll = s.input_scroll_x;
     let empty = s.input_buffer.is_empty() && s.comp_str.is_empty();
 
-    // 选区高亮（铺在文字下方）
+    // 选区高亮（铺在文字下方）：查前缀宽度缓存并减去水平滚动偏移
     if let Some((a, b)) = sel_range(s) {
-        let prefix_a: String = s.input_buffer.chars().take(a).collect();
-        let prefix_b: String = s.input_buffer.chars().take(b).collect();
-        let wa = text_w(hdc, s.font_item, &prefix_a);
-        let wb = text_w(hdc, s.font_item, &prefix_b);
-        let x0 = (txt_rc.left + wa).clamp(txt_rc.left, txt_rc.right);
-        let x1 = (txt_rc.left + wb).clamp(txt_rc.left, txt_rc.right);
+        let wa = width_at(s, a);
+        let wb = width_at(s, b);
+        let x0 = (txt_rc.left + wa - scroll).clamp(txt_rc.left, txt_rc.right);
+        let x1 = (txt_rc.left + wb - scroll).clamp(txt_rc.left, txt_rc.right);
         let hl = RECT {
             left: x0.min(x1),
             top: in_y + 8,
@@ -1914,33 +2171,34 @@ unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &TaskWinState) {
     if empty {
         gdi::draw_text(hdc, "输入新任务...", txt_rc, rgb(150, 150, 150),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, s.font_item);
-    } else if s.composing && !s.comp_str.is_empty() {
-        // 组字中：前缀 + 组合串（紫色 + 下划线）+ 后缀，让拼音立刻显示在输入框内
-        let prefix: String = s.input_buffer.chars().take(s.input_caret).collect();
-        let suffix: String = s.input_buffer.chars().skip(s.input_caret).collect();
+    } else {
+        // 文本可能比输入框宽：按滚动偏移整体左移，并裁剪到文本区
         let (_, line_h) = text_extent(hdc, s.font_item, "");
         let y = txt_rc.top + (txt_rc.bottom - txt_rc.top - line_h) / 2;
+        let base_x = txt_rc.left - scroll;
         let saved = SaveDC(hdc);
         IntersectClipRect(hdc, txt_rc.left, txt_rc.top, txt_rc.right, txt_rc.bottom);
-        let mut x = txt_rc.left;
-        if !prefix.is_empty() {
-            gdi::text_out(hdc, &prefix, x, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
-            x += text_w(hdc, s.font_item, &prefix);
-        }
-        let comp_w = text_w(hdc, s.font_item, &s.comp_str);
-        gdi::text_out(hdc, &s.comp_str, x, y, rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), s.font_item);
-        let brush = CreateSolidBrush(rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2));
-        let ul = RECT { left: x, top: y + line_h - 2, right: x + comp_w, bottom: y + line_h - 1 };
-        FillRect(hdc, &ul, brush);
-        DeleteObject(brush);
-        x += comp_w;
-        if !suffix.is_empty() {
-            gdi::text_out(hdc, &suffix, x, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
+        if s.composing && !s.comp_str.is_empty() {
+            // 组字中：前缀 + 组合串（紫色 + 下划线）+ 后缀，让拼音立刻显示在输入框内
+            let prefix: String = s.input_buffer.chars().take(s.input_caret).collect();
+            let suffix: String = s.input_buffer.chars().skip(s.input_caret).collect();
+            let comp_x = base_x + width_at(s, s.input_caret);
+            if !prefix.is_empty() {
+                gdi::text_out(hdc, &prefix, base_x, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
+            }
+            let comp_w = text_w(hdc, s.font_item, &s.comp_str);
+            gdi::text_out(hdc, &s.comp_str, comp_x, y, rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), s.font_item);
+            let brush = CreateSolidBrush(rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2));
+            let ul = RECT { left: comp_x, top: y + line_h - 2, right: comp_x + comp_w, bottom: y + line_h - 1 };
+            FillRect(hdc, &ul, brush);
+            DeleteObject(brush);
+            if !suffix.is_empty() {
+                gdi::text_out(hdc, &suffix, comp_x + comp_w, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
+            }
+        } else {
+            gdi::text_out(hdc, &s.input_buffer, base_x, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
         }
         RestoreDC(hdc, saved);
-    } else {
-        gdi::draw_text(hdc, &s.input_buffer, txt_rc, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, s.font_item);
     }
 
     // 日期胶囊：未选日期时显示「选择日期」，已选时显示 26-11-08
@@ -1970,10 +2228,9 @@ unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &TaskWinState) {
     let bang = RECT { left: prio.left, top: prio.top + 3, right: prio.right, bottom: prio.bottom - 3 };
     gdi::draw_bang_aa(px, stride, full, bang, rgb(prio_text.0, prio_text.1, prio_text.2), scale);
 
-    // 自绘插入光标（组字时停在组合串末尾）
+    // 自绘插入光标（组字时停在组合串末尾）；滚动偏移保证它始终在文本区内
     if s.caret_on && caret_active(hwnd, s) {
-        let prefix: String = s.input_buffer.chars().take(s.input_caret).collect();
-        let mut x = txt_rc.left + text_w(hdc, s.font_item, &prefix);
+        let mut x = txt_rc.left + width_at(s, s.input_caret) - scroll;
         if s.composing {
             x += text_w(hdc, s.font_item, &s.comp_str);
         }
