@@ -453,7 +453,7 @@ impl ITfContextOwnerCompositionSink_Impl for Store_Impl {
             to_string(&inner.text)
         };
         crate::taskwin::tsf_update_composition(text.clone());
-        crate::taskwin::ime_log(&format!("TSF update comp={:?}", text));
+        crate::taskwin::ime_log(&format!("TSF update comp_len={}", text.chars().count()));
         Ok(())
     }
 
@@ -479,8 +479,10 @@ impl ITfContextOwnerCompositionSink_Impl for Store_Impl {
             None
         };
         crate::taskwin::ime_log(&format!(
-            "TSF end final={:?} pinyin={:?} committed={:?}",
-            final_text, pinyin, committed
+            "TSF end final_len={} pinyin_len={} committed={}",
+            final_text.chars().count(),
+            pinyin.chars().count(),
+            committed.is_some()
         ));
         crate::taskwin::tsf_end_composition(committed);
         Ok(())

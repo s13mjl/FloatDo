@@ -96,6 +96,7 @@ unsafe extern "system" fn tray_wndproc(
 
 fn main() {
     unsafe {
+        taskwin::cleanup_ime_log();
         // 单实例互斥：每个实例都会把整张任务表读进内存再整表写回，
         // 双开必然互相覆盖数据，所以第二个实例只负责唤醒首实例然后退出。
         let mutex = CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX);

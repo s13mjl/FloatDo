@@ -546,13 +546,27 @@ unsafe fn clipboard_set_text(text: &str) -> bool {
 
 // ---------- 文本度量与输入法 ----------
 
-/// 临时诊断日志：记录输入法消息，便于定位中文组字问题。
+/// 输入法诊断日志：仅 debug 构建且设置环境变量 FLOATDO_IME_LOG=1 时启用。
+/// 只记录事件类型与长度，绝不写入用户输入文本；release 构建下函数体被编译为空，零开销。
+#[cfg(debug_assertions)]
 pub(crate) fn ime_log(msg: &str) {
     use std::io::Write;
+    if std::env::var_os("FLOATDO_IME_LOG").is_none() {
+        return;
+    }
     let path = std::env::temp_dir().join("floatdo_ime.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", msg);
     }
+}
+
+/// release 构建不产生任何输入法诊断日志。
+#[cfg(not(debug_assertions))]
+pub(crate) fn ime_log(_msg: &str) {}
+
+/// 启动时清掉旧版本遗留的输入法调试日志（其中可能含有明文任务标题）。
+pub fn cleanup_ime_log() {
+    let _ = std::fs::remove_file(std::env::temp_dir().join("floatdo_ime.log"));
 }
 
 /// 用指定字体度量文本宽高；空串返回行高（宽为 0）。
@@ -725,7 +739,11 @@ fn show_save_error(hwnd: HWND, err: &str) {
 
 /// 退出编辑/新建状态并清空输入框。
 fn clear_input(s: &mut TaskWinState) {
-    ime_log(&format!("CLEAR_INPUT buf={:?} comp={:?}", s.input_buffer, s.comp_str));
+    ime_log(&format!(
+        "CLEAR_INPUT buf_len={} comp_len={}",
+        s.input_buffer.chars().count(),
+        s.comp_str.chars().count()
+    ));
     s.input_buffer.clear();
     s.input_date = None;
     s.input_caret = 0;
@@ -1018,7 +1036,11 @@ unsafe extern "system" fn task_wndproc(
             s.composing = true;
             // 组字开始就删除选中的文本（与普通编辑框一致）
             delete_selection(s);
-            ime_log(&format!("START visible={} comp={:?}", s.input_visible, s.comp_str));
+            ime_log(&format!(
+                "START visible={} comp_len={}",
+                s.input_visible,
+                s.comp_str.chars().count()
+            ));
             if s.input_visible {
                 invalidate_input(hwnd);
                 let _ = UpdateWindow(hwnd);
@@ -1044,7 +1066,7 @@ unsafe extern "system" fn task_wndproc(
                 if !himc.is_invalid() {
                     if flags & GCS_RESULTSTR.0 != 0 {
                         if let Some(text) = ime_string(himc, GCS_RESULTSTR) {
-                            ime_log(&format!("COMP result={:?}", text));
+                            ime_log(&format!("COMP result_len={}", text.chars().count()));
                             delete_selection(s);
                             for ch in text.chars() {
                                 if ch.is_control() {
@@ -1060,14 +1082,19 @@ unsafe extern "system" fn task_wndproc(
                     }
                     if flags & GCS_COMPSTR.0 != 0 && !handled {
                         if let Some(text) = ime_string(himc, GCS_COMPSTR) {
-                            ime_log(&format!("COMP comp={:?}", text));
+                            ime_log(&format!("COMP comp_len={}", text.chars().count()));
                             s.comp_str = text;
                             read_comp = true;
                         }
                     }
                     let _ = ImmReleaseContext(hwnd, himc);
                     s.composing = !s.comp_str.is_empty();
-                    ime_log(&format!("COMP after buf={:?} comp={:?} composing={}", s.input_buffer, s.comp_str, s.composing));
+                    ime_log(&format!(
+                        "COMP after buf_len={} comp_len={} composing={}",
+                        s.input_buffer.chars().count(),
+                        s.comp_str.chars().count(),
+                        s.composing
+                    ));
                     if s.input_visible {
                         position_ime_window(hwnd, s);
                         invalidate_input(hwnd);
@@ -1094,7 +1121,11 @@ unsafe extern "system" fn task_wndproc(
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             let s = st();
-            ime_log(&format!("END buf={:?} comp={:?}", s.input_buffer, s.comp_str));
+            ime_log(&format!(
+                "END buf_len={} comp_len={}",
+                s.input_buffer.chars().count(),
+                s.comp_str.chars().count()
+            ));
             s.composing = false;
             s.comp_str.clear();
             if s.input_visible {
@@ -1445,8 +1476,12 @@ unsafe extern "system" fn task_wndproc(
         WM_CHAR => {
             let s = st();
             if s.input_visible {
-                ime_log(&format!("CHAR code={} ({:#x}) composing={} comp={:?} buf={:?}",
-                    wparam.0, wparam.0, s.composing, s.comp_str, s.input_buffer));
+                ime_log(&format!(
+                    "CHAR composing={} comp_len={} buf_len={}",
+                    s.composing,
+                    s.comp_str.chars().count(),
+                    s.input_buffer.chars().count()
+                ));
                 // 只有在真正拿到输入法组合串（可内嵌显示）时才屏蔽直接字符；
                 // 部分输入法（如微软拼音的 IMM 兼容模式）不会给组合串，而是把
                 // 拼音字母直接作为 WM_CHAR 发过来，此时必须照常写入输入框，
