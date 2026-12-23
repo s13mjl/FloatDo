@@ -9,10 +9,10 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::TextServices::{
-    ITextStoreACP_Impl, ITextStoreACPSink, ITfContext, ITfContextOwnerCompositionSink,
-    ITfContextOwnerCompositionSink_Impl, ITfContextOwner_Impl, ITfDocumentMgr, ITfSource,
-    ITfThreadMgr, CLSID_TF_ThreadMgr, TS_IAS_QUERYONLY, TS_RT_PLAIN, TS_RUNINFO, TS_SELECTION_ACP,
-    TS_SELECTIONSTYLE, TS_STATUS, TS_TEXTCHANGE, TEXT_STORE_LOCK_FLAGS,
+    CLSID_TF_ThreadMgr, ITextStoreACPSink, ITextStoreACP_Impl, ITfContext,
+    ITfContextOwnerCompositionSink, ITfContextOwnerCompositionSink_Impl, ITfContextOwner_Impl,
+    ITfDocumentMgr, ITfSource, ITfThreadMgr, TEXT_STORE_LOCK_FLAGS, TS_IAS_QUERYONLY, TS_RT_PLAIN,
+    TS_RUNINFO, TS_SELECTIONSTYLE, TS_SELECTION_ACP, TS_STATUS, TS_TEXTCHANGE,
 };
 
 #[derive(Default)]
@@ -63,7 +63,12 @@ impl ITextStoreACP_Impl for Store_Impl {
     }
 
     fn RequestLock(&self, dwlockflags: u32) -> Result<windows::core::HRESULT> {
-        let sink = self.inner.lock().unwrap_or_else(|e| e.into_inner()).sink.clone();
+        let sink = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sink
+            .clone();
         if let Some(sink) = sink {
             unsafe {
                 sink.OnLockGranted(TEXT_STORE_LOCK_FLAGS(dwlockflags))?;
@@ -143,7 +148,11 @@ impl ITextStoreACP_Impl for Store_Impl {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let len = inner.text.len() as i32;
         let s = acpstart.clamp(0, len);
-        let e = if acpend < 0 { len } else { acpend.clamp(s, len) };
+        let e = if acpend < 0 {
+            len
+        } else {
+            acpend.clamp(s, len)
+        };
         let mut copied = 0usize;
         if !pchplain.0.is_null() && cchplainreq > 0 {
             let count = ((e - s) as usize).min(cchplainreq as usize);
@@ -184,7 +193,8 @@ impl ITextStoreACP_Impl for Store_Impl {
         let len = inner.text.len() as i32;
         let s = acpstart.clamp(0, len) as usize;
         let e = acpend.clamp(acpstart, len) as usize;
-        let text: Vec<u16> = unsafe { std::slice::from_raw_parts(pchtext.0, cch as usize) }.to_vec();
+        let text: Vec<u16> =
+            unsafe { std::slice::from_raw_parts(pchtext.0, cch as usize) }.to_vec();
         inner.text.splice(s..e, text.iter().copied());
         let new_end = s + text.len();
         inner.sel_start = new_end as i32;
@@ -196,7 +206,11 @@ impl ITextStoreACP_Impl for Store_Impl {
         })
     }
 
-    fn GetFormattedText(&self, _acpstart: i32, _acpend: i32) -> Result<windows::Win32::System::Com::IDataObject> {
+    fn GetFormattedText(
+        &self,
+        _acpstart: i32,
+        _acpend: i32,
+    ) -> Result<windows::Win32::System::Com::IDataObject> {
         Err(Error::from_hresult(E_NOTIMPL))
     }
 
@@ -236,7 +250,8 @@ impl ITextStoreACP_Impl for Store_Impl {
         pacpend: *mut i32,
         pchange: *mut TS_TEXTCHANGE,
     ) -> Result<()> {
-        let text: Vec<u16> = unsafe { std::slice::from_raw_parts(pchtext.0, cch as usize) }.to_vec();
+        let text: Vec<u16> =
+            unsafe { std::slice::from_raw_parts(pchtext.0, cch as usize) }.to_vec();
         let (start, end, _composing, inserted) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let len = inner.text.len() as i32;
@@ -350,19 +365,19 @@ impl ITextStoreACP_Impl for Store_Impl {
     }
 
     fn GetEndACP(&self) -> Result<i32> {
-        Ok(self.inner.lock().unwrap_or_else(|e| e.into_inner()).text.len() as i32)
+        Ok(self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .text
+            .len() as i32)
     }
 
     fn GetActiveView(&self) -> Result<u32> {
         Ok(0)
     }
 
-    fn GetACPFromPoint(
-        &self,
-        _vcview: u32,
-        _ptscreen: *const POINT,
-        _dwflags: u32,
-    ) -> Result<i32> {
+    fn GetACPFromPoint(&self, _vcview: u32, _ptscreen: *const POINT, _dwflags: u32) -> Result<i32> {
         Ok(-1)
     }
 
@@ -397,7 +412,13 @@ impl ITfContextOwner_Impl for Store_Impl {
         Ok(-1)
     }
 
-    fn GetTextExt(&self, _acpstart: i32, _acpend: i32, prc: *mut RECT, _pfclipped: *mut BOOL) -> Result<()> {
+    fn GetTextExt(
+        &self,
+        _acpstart: i32,
+        _acpend: i32,
+        prc: *mut RECT,
+        _pfclipped: *mut BOOL,
+    ) -> Result<()> {
         let rc = crate::taskwin::tsf_caret_rect();
         unsafe {
             if !prc.is_null() {
@@ -419,7 +440,10 @@ impl ITfContextOwner_Impl for Store_Impl {
         Ok(self.hwnd)
     }
 
-    fn GetAttribute(&self, _rguidattribute: *const windows::core::GUID) -> Result<windows::core::VARIANT> {
+    fn GetAttribute(
+        &self,
+        _rguidattribute: *const windows::core::GUID,
+    ) -> Result<windows::core::VARIANT> {
         Err(Error::from_hresult(E_NOTIMPL))
     }
 }
@@ -510,9 +534,10 @@ pub fn is_active() -> bool {
 /// 初始化 TSF 并让当前窗口成为 TSF 焦点；失败时保持 IMM 路径。
 pub unsafe fn init(hwnd: HWND) -> bool {
     let result = (|| -> Result<Handles> {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        crate::taskwin::ime_log!("TSF step coinit hr={:?}", hr);
-        let thread_mgr: ITfThreadMgr = CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        let _hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        crate::taskwin::ime_log!("TSF step coinit hr={:?}", _hr);
+        let thread_mgr: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
         crate::taskwin::ime_log!("TSF step thread_mgr");
         let client_id = thread_mgr.Activate()?;
         crate::taskwin::ime_log!("TSF step activate");
@@ -525,13 +550,7 @@ pub unsafe fn init(hwnd: HWND) -> bool {
         let unknown: windows::core::IUnknown = store.into();
         let mut ctx: Option<ITfContext> = None;
         let mut cookie = 0u32;
-        doc.CreateContext(
-            client_id,
-            0,
-            Some(&unknown),
-            &mut ctx,
-            &mut cookie,
-        )?;
+        doc.CreateContext(client_id, 0, Some(&unknown), &mut ctx, &mut cookie)?;
         crate::taskwin::ime_log!("TSF step context");
         let ctx = ctx.ok_or_else(|| Error::from_hresult(E_NOTIMPL))?;
         doc.Push(Some(&ctx))?;
@@ -558,8 +577,8 @@ pub unsafe fn init(hwnd: HWND) -> bool {
             crate::taskwin::ime_log!("TSF init ok");
             true
         }
-        Err(e) => {
-            crate::taskwin::ime_log!("TSF init failed: {}", e);
+        Err(_e) => {
+            crate::taskwin::ime_log!("TSF init failed: {}", _e);
             false
         }
     }

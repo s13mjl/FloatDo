@@ -1,9 +1,9 @@
 //! 托盘图标右键菜单（共享模块，供 main.rs tray_wndproc 调用）。
 
 use crate::{ball, startup};
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
 
 const CMD_TOGGLE_BALL: u32 = 1;
 const CMD_QUIT: u32 = 2;

@@ -18,12 +18,12 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{w, PCWSTR};
 
 /// 单实例互斥量名称（Local\ 作用域：同一登录会话内唯一）。
 const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\FloatDo_SingleInstance");
@@ -194,8 +194,12 @@ fn main() {
             tray_class,
             w!("FloatDoTray"),
             WINDOW_STYLE::default(),
-            0, 0, 0, 0,
-            None, None,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
             hinst,
             None,
         ) else {
@@ -206,7 +210,10 @@ fn main() {
         TRAY_HWND.store(tray_hwnd.0, Ordering::Relaxed);
         let tray_icon_ptr = gdi::make_tray_icon().map_or(std::ptr::null_mut(), |h| h.0);
         TRAY_ICON.store(tray_icon_ptr, Ordering::Relaxed);
-        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Relaxed,
+        );
         add_tray_icon();
 
         // 消息循环

@@ -1,29 +1,29 @@
 //! 任务窗口 —— 纯 Win32 自绘（无 Edit/ListBox 控件，内存占用最低）。
 
 use crate::gdi::{self, rgb};
-use crate::store::{short_date, TaskStore, today};
+use crate::store::{short_date, today, TaskStore};
 use chrono::{Datelike, Local, NaiveDate};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, MutexGuard};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::Ime::{
-    CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING,
-    ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
-    ImmSetCompositionWindow,
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT,
+    COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING,
+    ISC_SHOWUICOMPOSITIONWINDOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
     VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_V, VK_X, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{w, PCWSTR};
 
 pub const WIN_W: i32 = 380;
 pub const WIN_H: i32 = 550;
@@ -256,8 +256,12 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             class,
             w!("待办事项"),
             WS_POPUP,
-            win_x, win_y, init_w, init_h,
-            None, None,
+            win_x,
+            win_y,
+            init_w,
+            init_h,
+            None,
+            None,
             hinst,
             None,
         ) else {
@@ -277,7 +281,11 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
 
         let dpi = {
             let d = GetDpiForWindow(hwnd);
-            if d == 0 { sys_dpi } else { d }
+            if d == 0 {
+                sys_dpi
+            } else {
+                d
+            }
         };
 
         let st_ptr = Box::into_raw(Box::new(TaskWinState {
@@ -362,8 +370,12 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             cal_class,
             w!("选择日期"),
             WS_POPUP,
-            0, 0, CAL_W, CAL_H,
-            hwnd, None,
+            0,
+            0,
+            CAL_W,
+            CAL_H,
+            hwnd,
+            None,
             hinst,
             None,
         ) else {
@@ -371,7 +383,11 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
         };
         let cal_dpi = {
             let d = GetDpiForWindow(cal_hwnd);
-            if d == 0 { dpi } else { d }
+            if d == 0 {
+                dpi
+            } else {
+                d
+            }
         };
         let cal_scale = cal_dpi as f32 / 96.0;
         let _ = SetWindowPos(
@@ -576,7 +592,10 @@ fn buf_char_count(buf: &str) -> usize {
 }
 
 fn buf_byte_index(buf: &str, char_idx: usize) -> usize {
-    buf.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(buf.len())
+    buf.char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(buf.len())
 }
 
 fn buf_insert(buf: &mut String, char_idx: usize, ch: char) {
@@ -899,7 +918,11 @@ pub(crate) fn ime_log_write(msg: &str) {
         return;
     }
     let path = std::env::temp_dir().join("floatdo_ime.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = writeln!(f, "{}", msg);
     }
 }
@@ -991,7 +1014,12 @@ unsafe fn position_ime_window(hwnd: HWND, s: &TaskWinState) {
 pub fn tsf_caret_rect() -> RECT {
     unsafe {
         if taskwin_ptr().is_null() {
-            return RECT { left: 0, top: 0, right: 1, bottom: 1 };
+            return RECT {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: 1,
+            };
         }
         let s = st();
         let comp_w = if s.comp_str.is_empty() {
@@ -1034,7 +1062,12 @@ pub fn tsf_input_rect() -> RECT {
         };
         let _ = ClientToScreen(s.hwnd, &mut tl);
         let _ = ClientToScreen(s.hwnd, &mut br);
-        RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
+        RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        }
     }
 }
 
@@ -1102,10 +1135,13 @@ pub fn tsf_end_composition(committed: Option<String>) {
 
 /// 数据落盘失败时弹窗提示，避免出现「界面显示成功、重启后任务消失」的静默失败。
 fn show_save_error(hwnd: HWND, err: &str) {
-    let text: Vec<u16> = format!("保存任务失败：{}\n\n请检查数据目录是否可写、磁盘是否已满。", err)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let text: Vec<u16> = format!(
+        "保存任务失败：{}\n\n请检查数据目录是否可写、磁盘是否已满。",
+        err
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
     let title: Vec<u16> = "FloatDo".encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         MessageBoxW(
@@ -1211,7 +1247,11 @@ fn cal_first_weekday(year: i32, month: u32) -> i32 {
 }
 
 fn cal_days_in_month(year: i32, month: u32) -> i32 {
-    let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let (ny, nm) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
     match (
         NaiveDate::from_ymd_opt(year, month, 1),
         NaiveDate::from_ymd_opt(ny, nm, 1),
@@ -1489,11 +1529,16 @@ unsafe extern "system" fn task_wndproc(
             }
             let s = st();
             let flags = lparam.0 as u32;
-            let mut handled = false;     // 结果串已由我们插入
-            let mut read_comp = false;   // 成功读取到组合串
+            let mut handled = false; // 结果串已由我们插入
+            let mut read_comp = false; // 成功读取到组合串
             if s.input_visible {
                 let himc = ImmGetContext(hwnd);
-                ime_log!("COMP flags={:#x} himc_invalid={} vis={}", flags, himc.is_invalid(), s.input_visible);
+                ime_log!(
+                    "COMP flags={:#x} himc_invalid={} vis={}",
+                    flags,
+                    himc.is_invalid(),
+                    s.input_visible
+                );
                 if !himc.is_invalid() {
                     if flags & GCS_RESULTSTR.0 != 0 {
                         if let Some(text) = ime_string(himc, GCS_RESULTSTR) {
@@ -1589,7 +1634,10 @@ unsafe extern "system" fn task_wndproc(
                 let _ = GetCursorPos(&mut gp);
                 let mut rc = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut rc);
-                s.drag_off = POINT { x: gp.x - rc.left, y: gp.y - rc.top };
+                s.drag_off = POINT {
+                    x: gp.x - rc.left,
+                    y: gp.y - rc.top,
+                };
                 SetCapture(hwnd);
                 return LRESULT(0);
             }
@@ -1729,7 +1777,15 @@ unsafe extern "system" fn task_wndproc(
                 let _ = GetCursorPos(&mut gp);
                 let nx = gp.x - s.drag_off.x;
                 let ny = gp.y - s.drag_off.y;
-                let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
             LRESULT(0)
         }
@@ -1741,9 +1797,17 @@ unsafe extern "system" fn task_wndproc(
                 let _ = ScreenToClient(hwnd, &mut p);
                 let p = to_logical(p, s.scale);
                 let icon = if p.y < TITLE_H {
-                    if p.x <= 45 { IDC_HAND } else { IDC_ARROW }
+                    if p.x <= 45 {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    }
                 } else if p.y < TITLE_H + HEADER_H {
-                    if p.x > WIN_W - 60 { IDC_HAND } else { IDC_ARROW }
+                    if p.x > WIN_W - 60 {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    }
                 } else if s.input_visible && p.y < TITLE_H + HEADER_H + INPUT_H {
                     if in_rect(chip_rect(s), p) || in_rect(prio_chip_rect(s), p) {
                         IDC_HAND
@@ -1837,7 +1901,11 @@ unsafe extern "system" fn task_wndproc(
                 }
                 let changed = {
                     let mut store = lock_store(s);
-                    if is_undo { store.undo() } else { store.redo() }
+                    if is_undo {
+                        store.undo()
+                    } else {
+                        store.redo()
+                    }
                 };
                 match changed {
                     Ok(true) => {
@@ -1905,7 +1973,8 @@ unsafe extern "system" fn task_wndproc(
                     // 复制 / 剪切 / 粘贴
                     if vk == VK_V.0 {
                         if let Some(text) = clipboard_get_text() {
-                            let cleaned = text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " ");
+                            let cleaned =
+                                text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " ");
                             input_record(s);
                             delete_selection(s);
                             for ch in cleaned.chars() {
@@ -1986,7 +2055,9 @@ unsafe extern "system" fn task_wndproc(
                                     Some(id) => store
                                         .update(&id, &title, date.as_deref(), priority)
                                         .map(|_| ()),
-                                    None => store.add(&title, date.as_deref(), priority).map(|_| ()),
+                                    None => {
+                                        store.add(&title, date.as_deref(), priority).map(|_| ())
+                                    }
                                 }
                             };
                             if let Err(e) = result {
@@ -2044,7 +2115,11 @@ unsafe fn invalidate_input(hwnd: HWND) {
     // InvalidateRect 使用物理客户区坐标
     let scale = {
         let ptr = taskwin_ptr();
-        if ptr.is_null() { 1.0 } else { (*ptr).scale }
+        if ptr.is_null() {
+            1.0
+        } else {
+            (*ptr).scale
+        }
     };
     let top = TITLE_H + HEADER_H;
     let rc = RECT {
@@ -2096,35 +2171,96 @@ unsafe fn paint(hwnd: HWND) {
         std::ptr::copy_nonoverlapping(s.cache_bits as *const u8, bits as *mut u8, frame_bytes);
         draw_input_row(hwnd, mem, bits as *mut u32, s);
         // GDI 文字会把 alpha 写成 0，分层窗口下必须补回不透明
-        force_opaque(bits as *mut u32, row_top, row_top + INPUT_H, scale, stride, ph);
+        force_opaque(
+            bits as *mut u32,
+            row_top,
+            row_top + INPUT_H,
+            scale,
+            stride,
+            ph,
+        );
         push_layered(hwnd, mem, pw, ph);
         let _ = EndPaint(hwnd, &ps);
         return;
     }
 
-    let full = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: WIN_W,
+        bottom: WIN_H,
+    };
     let bg = CreateSolidBrush(rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2));
     FillRect(mem, &full, bg);
     let _ = DeleteObject(bg);
 
     // 标题栏
-    let title_rc = RECT { left: 0, top: 0, right: WIN_W, bottom: TITLE_H };
-    gdi::draw_text(mem, "待办事项", title_rc, rgb(C_MUTED.0, C_MUTED.1, C_MUTED.2),
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE, s.font_header);
-    let close_rc = RECT { left: 0, top: 0, right: 45, bottom: TITLE_H };
-    gdi::draw_text(mem, "×", close_rc, rgb(C_MUTED.0, C_MUTED.1, C_MUTED.2),
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE, s.font_btn);
+    let title_rc = RECT {
+        left: 0,
+        top: 0,
+        right: WIN_W,
+        bottom: TITLE_H,
+    };
+    gdi::draw_text(
+        mem,
+        "待办事项",
+        title_rc,
+        rgb(C_MUTED.0, C_MUTED.1, C_MUTED.2),
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        s.font_header,
+    );
+    let close_rc = RECT {
+        left: 0,
+        top: 0,
+        right: 45,
+        bottom: TITLE_H,
+    };
+    gdi::draw_text(
+        mem,
+        "×",
+        close_rc,
+        rgb(C_MUTED.0, C_MUTED.1, C_MUTED.2),
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        s.font_btn,
+    );
 
     // header
     let hdr_y = TITLE_H;
-    let hdr_title = RECT { left: 20, top: hdr_y, right: 200, bottom: hdr_y + HEADER_H };
-    gdi::draw_text(mem, "我的待办", hdr_title, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE, s.font_title);
-    let add_rc = RECT { left: WIN_W - 20 - 36, top: hdr_y + 10, right: WIN_W - 20, bottom: hdr_y + 10 + 36 };
+    let hdr_title = RECT {
+        left: 20,
+        top: hdr_y,
+        right: 200,
+        bottom: hdr_y + HEADER_H,
+    };
+    gdi::draw_text(
+        mem,
+        "我的待办",
+        hdr_title,
+        rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        s.font_title,
+    );
+    let add_rc = RECT {
+        left: WIN_W - 20 - 36,
+        top: hdr_y + 10,
+        right: WIN_W - 20,
+        bottom: hdr_y + 10 + 36,
+    };
     // 直接贴 ➕ emoji 彩色位图
     let pad = 6;
-    let img_rc = RECT { left: add_rc.left + pad, top: add_rc.top + pad, right: add_rc.right - pad, bottom: add_rc.bottom - pad };
-    gdi::blit_bgra(mem, img_rc, crate::emoji::PLUS_EMOJI, crate::emoji::PLUS_EMOJI_W, crate::emoji::PLUS_EMOJI_H);
+    let img_rc = RECT {
+        left: add_rc.left + pad,
+        top: add_rc.top + pad,
+        right: add_rc.right - pad,
+        bottom: add_rc.bottom - pad,
+    };
+    gdi::blit_bgra(
+        mem,
+        img_rc,
+        crate::emoji::PLUS_EMOJI,
+        crate::emoji::PLUS_EMOJI_W,
+        crate::emoji::PLUS_EMOJI_H,
+    );
 
     // 输入框（含输入法组合串，属于随打字变化的内容，单独绘制）
     if s.input_visible {
@@ -2135,10 +2271,17 @@ unsafe fn paint(hwnd: HWND) {
     let top = list_top(s);
     let tasks = lock_store(s).all();
     let maxs = scroll_max(tasks.len(), top);
-    if s.scroll_y > maxs { s.scroll_y = maxs; }
+    if s.scroll_y > maxs {
+        s.scroll_y = maxs;
+    }
     let saved = SaveDC(mem);
     IntersectClipRect(mem, 0, top, WIN_W, WIN_H);
-    let clip = RECT { left: 0, top, right: WIN_W, bottom: WIN_H };
+    let clip = RECT {
+        left: 0,
+        top,
+        right: WIN_W,
+        bottom: WIN_H,
+    };
     let mut y = top - s.scroll_y;
     for task in &tasks {
         draw_card(mem, bits as *mut u32, clip, s, task, y);
@@ -2147,19 +2290,50 @@ unsafe fn paint(hwnd: HWND) {
 
     // 滚动条：内容超出可视区时显示
     if let Some(m) = sb_metrics_for(s, tasks.len()) {
-        gdi::round_rect_aa(bits as *mut u32, stride, clip, m.track, 3.0,
-            rgb(236, 237, 241), rgb(236, 237, 241), 0.0, scale);
+        gdi::round_rect_aa(
+            bits as *mut u32,
+            stride,
+            clip,
+            m.track,
+            3.0,
+            rgb(236, 237, 241),
+            rgb(236, 237, 241),
+            0.0,
+            scale,
+        );
         let th = m.thumb(s.scroll_y);
-        gdi::round_rect_aa(bits as *mut u32, stride, clip, th, 3.0,
-            rgb(172, 165, 210), rgb(172, 165, 210), 0.0, scale);
+        gdi::round_rect_aa(
+            bits as *mut u32,
+            stride,
+            clip,
+            th,
+            3.0,
+            rgb(172, 165, 210),
+            rgb(172, 165, 210),
+            0.0,
+            scale,
+        );
     }
     let _ = RestoreDC(mem, saved);
 
     // 窗口外轮廓：1px 灰色细线，避免纯白背景下看不清窗口边界
-    gdi::stroke_round_rect_aa(bits as *mut u32, stride, full, full, CORNER_R as f32, 1.6,
-        rgb(194, 199, 205), scale);
+    gdi::stroke_round_rect_aa(
+        bits as *mut u32,
+        stride,
+        full,
+        full,
+        CORNER_R as f32,
+        1.6,
+        rgb(194, 199, 205),
+        scale,
+    );
 
-    gdi::round_corner_alpha(bits as *mut u32, pw, ph, (CORNER_R as f32 * scale).round() as i32);
+    gdi::round_corner_alpha(
+        bits as *mut u32,
+        pw,
+        ph,
+        (CORNER_R as f32 * scale).round() as i32,
+    );
 
     // 缓存整帧成品；快速路径会在这块缓存上重绘输入行
     std::ptr::copy_nonoverlapping(bits as *const u8, s.cache_bits as *mut u8, frame_bytes);
@@ -2186,7 +2360,10 @@ unsafe fn force_opaque(px: *mut u32, y0: i32, y1: i32, scale: f32, stride: i32, 
 unsafe fn push_layered(hwnd: HWND, mem: HDC, w: i32, h: i32) {
     let mut rc = RECT::default();
     let _ = GetWindowRect(hwnd, &mut rc);
-    let pt_dst = POINT { x: rc.left, y: rc.top };
+    let pt_dst = POINT {
+        x: rc.left,
+        y: rc.top,
+    };
     let pt_src = POINT { x: 0, y: 0 };
     let sz = SIZE { cx: w, cy: h };
     let blend = BLENDFUNCTION {
@@ -2211,13 +2388,32 @@ unsafe fn push_layered(hwnd: HWND, mem: HDC, w: i32, h: i32) {
 /// 绘制输入行：输入框、日期胶囊、重要性按钮、文本（含输入法组合串）与插入光标。
 unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &mut TaskWinState) {
     update_input_scroll(s);
-    let full = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: WIN_W,
+        bottom: WIN_H,
+    };
     let stride = s.phys_w();
     let scale = s.scale;
     let in_y = TITLE_H + HEADER_H;
-    let in_rc = RECT { left: 20, top: in_y + 5, right: WIN_W - 20, bottom: in_y + INPUT_H - 5 };
-    gdi::round_rect_aa(px, stride, full, in_rc, 10.0,
-        rgb(C_CARD.0, C_CARD.1, C_CARD.2), rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), 1.0, scale);
+    let in_rc = RECT {
+        left: 20,
+        top: in_y + 5,
+        right: WIN_W - 20,
+        bottom: in_y + INPUT_H - 5,
+    };
+    gdi::round_rect_aa(
+        px,
+        stride,
+        full,
+        in_rc,
+        10.0,
+        rgb(C_CARD.0, C_CARD.1, C_CARD.2),
+        rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2),
+        1.0,
+        scale,
+    );
 
     let chip = chip_rect(s);
     let prio = prio_chip_rect(s);
@@ -2243,8 +2439,14 @@ unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &mut TaskWinStat
     }
 
     if empty {
-        gdi::draw_text(hdc, "输入新任务...", txt_rc, rgb(150, 150, 150),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, s.font_item);
+        gdi::draw_text(
+            hdc,
+            "输入新任务...",
+            txt_rc,
+            rgb(150, 150, 150),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            s.font_item,
+        );
     } else {
         // 文本可能比输入框宽：按滚动偏移整体左移，并裁剪到文本区
         let (_, line_h) = text_extent(hdc, s.font_item, "");
@@ -2258,37 +2460,88 @@ unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &mut TaskWinStat
             let suffix: String = s.input_buffer.chars().skip(s.input_caret).collect();
             let comp_x = base_x + width_at(s, s.input_caret);
             if !prefix.is_empty() {
-                gdi::text_out(hdc, &prefix, base_x, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
+                gdi::text_out(
+                    hdc,
+                    &prefix,
+                    base_x,
+                    y,
+                    rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2),
+                    s.font_item,
+                );
             }
             let comp_w = text_w(hdc, s.font_item, &s.comp_str);
-            gdi::text_out(hdc, &s.comp_str, comp_x, y, rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), s.font_item);
+            gdi::text_out(
+                hdc,
+                &s.comp_str,
+                comp_x,
+                y,
+                rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2),
+                s.font_item,
+            );
             let brush = CreateSolidBrush(rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2));
-            let ul = RECT { left: comp_x, top: y + line_h - 2, right: comp_x + comp_w, bottom: y + line_h - 1 };
+            let ul = RECT {
+                left: comp_x,
+                top: y + line_h - 2,
+                right: comp_x + comp_w,
+                bottom: y + line_h - 1,
+            };
             FillRect(hdc, &ul, brush);
             let _ = DeleteObject(brush);
             if !suffix.is_empty() {
-                gdi::text_out(hdc, &suffix, comp_x + comp_w, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
+                gdi::text_out(
+                    hdc,
+                    &suffix,
+                    comp_x + comp_w,
+                    y,
+                    rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2),
+                    s.font_item,
+                );
             }
         } else {
-            gdi::text_out(hdc, &s.input_buffer, base_x, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
+            gdi::text_out(
+                hdc,
+                &s.input_buffer,
+                base_x,
+                y,
+                rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2),
+                s.font_item,
+            );
         }
         let _ = RestoreDC(hdc, saved);
     }
 
     // 日期胶囊：未选日期时显示「选择日期」，已选时显示 26-11-08
     let (chip_border, chip_text_color) = if s.input_date.is_some() {
-        (rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2))
+        (
+            rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2),
+            rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2),
+        )
     } else {
         (rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2), rgb(150, 150, 150))
     };
-    gdi::round_rect_aa(px, stride, full, chip, 9.0,
-        rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2), chip_border, 1.0, scale);
+    gdi::round_rect_aa(
+        px,
+        stride,
+        full,
+        chip,
+        9.0,
+        rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2),
+        chip_border,
+        1.0,
+        scale,
+    );
     let label = match &s.input_date {
         Some(d) => short_date(d),
         None => "选择日期".to_string(),
     };
-    gdi::draw_text(hdc, &label, chip, chip_text_color,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE, s.font_date);
+    gdi::draw_text(
+        hdc,
+        &label,
+        chip,
+        chip_text_color,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        s.font_date,
+    );
 
     // 重要性按钮：0 默认（灰）、1 重要（黄）、2 非常重要（红），点击循环切换
     let (prio_border, prio_text) = match s.input_priority {
@@ -2296,11 +2549,31 @@ unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &mut TaskWinStat
         2 => (C_PRIO_2, C_PRIO_2),
         _ => (C_BORDER, (150, 150, 150)),
     };
-    gdi::round_rect_aa(px, stride, full, prio, 9.0,
+    gdi::round_rect_aa(
+        px,
+        stride,
+        full,
+        prio,
+        9.0,
         rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2),
-        rgb(prio_border.0, prio_border.1, prio_border.2), 1.0, scale);
-    let bang = RECT { left: prio.left, top: prio.top + 3, right: prio.right, bottom: prio.bottom - 3 };
-    gdi::draw_bang_aa(px, stride, full, bang, rgb(prio_text.0, prio_text.1, prio_text.2), scale);
+        rgb(prio_border.0, prio_border.1, prio_border.2),
+        1.0,
+        scale,
+    );
+    let bang = RECT {
+        left: prio.left,
+        top: prio.top + 3,
+        right: prio.right,
+        bottom: prio.bottom - 3,
+    };
+    gdi::draw_bang_aa(
+        px,
+        stride,
+        full,
+        bang,
+        rgb(prio_text.0, prio_text.1, prio_text.2),
+        scale,
+    );
 
     // 自绘插入光标（组字时停在组合串末尾）；滚动偏移保证它始终在文本区内
     if s.caret_on && caret_active(hwnd, s) {
@@ -2336,22 +2609,59 @@ unsafe fn draw_card(
     // 正在编辑的任务用紫色描边标记
     let editing = s.editing_id.as_deref() == Some(task.id.as_str());
     let border = if editing { C_PURPLE } else { C_BORDER };
-    let card = RECT { left: MARGIN_X, top: y, right: WIN_W - MARGIN_X, bottom: y + CARD_H };
-    gdi::round_rect_aa(px, stride, clip, card, 12.0,
-        rgb(bg.0, bg.1, bg.2), rgb(border.0, border.1, border.2),
-        if editing { 1.5 } else { 1.0 }, scale);
+    let card = RECT {
+        left: MARGIN_X,
+        top: y,
+        right: WIN_W - MARGIN_X,
+        bottom: y + CARD_H,
+    };
+    gdi::round_rect_aa(
+        px,
+        stride,
+        clip,
+        card,
+        12.0,
+        rgb(bg.0, bg.1, bg.2),
+        rgb(border.0, border.1, border.2),
+        if editing { 1.5 } else { 1.0 },
+        scale,
+    );
 
     let cx = MARGIN_X + 15 + 11;
     let cy = y + CARD_H / 2;
-    let chk = RECT { left: cx - 9, top: cy - 9, right: cx + 9, bottom: cy + 9 };
+    let chk = RECT {
+        left: cx - 9,
+        top: cy - 9,
+        right: cx + 9,
+        bottom: cy + 9,
+    };
     if task.completed {
-        gdi::fill_ellipse_aa(px, stride, clip, chk, rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), scale);
+        gdi::fill_ellipse_aa(
+            px,
+            stride,
+            clip,
+            chk,
+            rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2),
+            scale,
+        );
     } else {
-        gdi::stroke_ellipse_aa(px, stride, clip, chk, 2.0, rgb(C_CHK_BORDER.0, C_CHK_BORDER.1, C_CHK_BORDER.2), scale);
+        gdi::stroke_ellipse_aa(
+            px,
+            stride,
+            clip,
+            chk,
+            2.0,
+            rgb(C_CHK_BORDER.0, C_CHK_BORDER.1, C_CHK_BORDER.2),
+            scale,
+        );
     }
 
     let text_color = if task.completed { C_MUTED } else { C_TEXT };
-    let font = if task.completed { s.font_item_done } else { s.font_item };
+    let font = if task.completed {
+        s.font_item_done
+    } else {
+        s.font_item
+    };
     let date_txt = task.display_date();
     let level = task.level();
     // 日期用 TextOut 精确右对齐（不做矩形裁剪，杜绝字形被切掉）
@@ -2363,7 +2673,10 @@ unsafe fn draw_card(
             let wide: Vec<u16> = d.encode_utf16().collect();
             let _ = GetTextExtentPoint32W(hdc, &wide, &mut sz);
             SelectObject(hdc, old);
-            (if sz.cx > 0 { sz.cx } else { 56 }, if sz.cy > 0 { sz.cy } else { 18 })
+            (
+                if sz.cx > 0 { sz.cx } else { 56 },
+                if sz.cy > 0 { sz.cy } else { 18 },
+            )
         }
         None => (0, 0),
     };
@@ -2374,7 +2687,12 @@ unsafe fn draw_card(
     }
     let badge = if level > 0 {
         let cy = y + CARD_H / 2;
-        let rc = RECT { left: right_edge - 18, top: cy - 9, right: right_edge, bottom: cy + 9 };
+        let rc = RECT {
+            left: right_edge - 18,
+            top: cy - 9,
+            right: right_edge,
+            bottom: cy + 9,
+        };
         right_edge = rc.left - 6;
         Some(rc)
     } else {
@@ -2385,9 +2703,20 @@ unsafe fn draw_card(
     } else {
         WIN_W - MARGIN_X - 50
     };
-    let txt = RECT { left: MARGIN_X + 15 + 34, top: y, right: title_right, bottom: y + CARD_H };
-    gdi::draw_text(hdc, &task.title, txt, rgb(text_color.0, text_color.1, text_color.2),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, font);
+    let txt = RECT {
+        left: MARGIN_X + 15 + 34,
+        top: y,
+        right: title_right,
+        bottom: y + CARD_H,
+    };
+    gdi::draw_text(
+        hdc,
+        &task.title,
+        txt,
+        rgb(text_color.0, text_color.1, text_color.2),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        font,
+    );
 
     // 重要性感叹号：1 黄色、2 红色
     if let Some(rc) = badge {
@@ -2403,13 +2732,30 @@ unsafe fn draw_card(
     // 设定了日期的任务，在标题右侧显示 26-11-08
     if let Some(d) = date_txt {
         let date_color = if task.completed { C_DEL } else { C_MUTED };
-        gdi::text_out(hdc, &d, date_right - date_w, y + (CARD_H - date_h) / 2,
-            rgb(date_color.0, date_color.1, date_color.2), s.font_date);
+        gdi::text_out(
+            hdc,
+            &d,
+            date_right - date_w,
+            y + (CARD_H - date_h) / 2,
+            rgb(date_color.0, date_color.1, date_color.2),
+            s.font_date,
+        );
     }
 
-    let del = RECT { left: WIN_W - MARGIN_X - 24 - 12, top: y, right: WIN_W - MARGIN_X, bottom: y + CARD_H };
-    gdi::draw_text(hdc, "×", del, rgb(C_DEL.0, C_DEL.1, C_DEL.2),
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE, s.font_btn);
+    let del = RECT {
+        left: WIN_W - MARGIN_X - 24 - 12,
+        top: y,
+        right: WIN_W - MARGIN_X,
+        bottom: y + CARD_H,
+    };
+    gdi::draw_text(
+        hdc,
+        "×",
+        del,
+        rgb(C_DEL.0, C_DEL.1, C_DEL.2),
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        s.font_btn,
+    );
 }
 
 fn point_from_lparam(lp: LPARAM) -> POINT {
@@ -2487,7 +2833,11 @@ unsafe extern "system" fn cal_wndproc(
                 let _ = GetCursorPos(&mut p);
                 let _ = ScreenToClient(hwnd, &mut p);
                 let p = to_logical(p, cal.scale);
-                let icon = if cal_hit(cal, p) != CAL_HIT_NONE { IDC_HAND } else { IDC_ARROW };
+                let icon = if cal_hit(cal, p) != CAL_HIT_NONE {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
                 SetCursor(LoadCursorW(None, icon).unwrap_or_default());
                 return LRESULT(1);
             }
@@ -2563,12 +2913,26 @@ unsafe fn cal_paint(hwnd: HWND) {
     let _ = SetViewportExtEx(mem, cw, ch, None);
     let _ = SetViewportOrgEx(mem, 0, 0, None);
 
-    let full = RECT { left: 0, top: 0, right: CAL_W, bottom: CAL_H };
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: CAL_W,
+        bottom: CAL_H,
+    };
     let bg = CreateSolidBrush(rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2));
     FillRect(mem, &full, bg);
     let _ = DeleteObject(bg);
-    gdi::round_rect_aa(bits as *mut u32, cw, full, full, 12.0,
-        rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2), rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2), 1.0, scale);
+    gdi::round_rect_aa(
+        bits as *mut u32,
+        cw,
+        full,
+        full,
+        12.0,
+        rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2),
+        rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2),
+        1.0,
+        scale,
+    );
 
     let purple = rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2);
     let muted = rgb(C_MUTED.0, C_MUTED.1, C_MUTED.2);
@@ -2577,10 +2941,34 @@ unsafe fn cal_paint(hwnd: HWND) {
     // 月份导航（矢量抗锯齿箭头，避免字形锯齿）
     let prev = cal_prev_rect();
     let next = cal_next_rect();
-    gdi::draw_chevron_aa(bits as *mut u32, cw, full, prev,
-        true, 2.4, if cal.hover == CAL_HIT_PREV { purple } else { muted }, scale);
-    gdi::draw_chevron_aa(bits as *mut u32, cw, full, next,
-        false, 2.4, if cal.hover == CAL_HIT_NEXT { purple } else { muted }, scale);
+    gdi::draw_chevron_aa(
+        bits as *mut u32,
+        cw,
+        full,
+        prev,
+        true,
+        2.4,
+        if cal.hover == CAL_HIT_PREV {
+            purple
+        } else {
+            muted
+        },
+        scale,
+    );
+    gdi::draw_chevron_aa(
+        bits as *mut u32,
+        cw,
+        full,
+        next,
+        false,
+        2.4,
+        if cal.hover == CAL_HIT_NEXT {
+            purple
+        } else {
+            muted
+        },
+        scale,
+    );
     let title = format!("{}年{}月", cal.view_year, cal.view_month);
     let trc = RECT {
         left: CAL_PAD + 30,
@@ -2588,7 +2976,14 @@ unsafe fn cal_paint(hwnd: HWND) {
         right: CAL_W - CAL_PAD - 30,
         bottom: CAL_HDR_Y + CAL_HDR_H,
     };
-    gdi::draw_text(mem, &title, trc, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE, cal.font_hdr);
+    gdi::draw_text(
+        mem,
+        &title,
+        trc,
+        text,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        cal.font_hdr,
+    );
 
     // 星期行
     let names = ["日", "一", "二", "三", "四", "五", "六"];
@@ -2599,8 +2994,19 @@ unsafe fn cal_paint(hwnd: HWND) {
             right: CAL_PAD + (i as i32 + 1) * CAL_CELL,
             bottom: CAL_GRID_Y,
         };
-        let c = if i == 0 || i == 6 { rgb(C_WEEKEND.0, C_WEEKEND.1, C_WEEKEND.2) } else { muted };
-        gdi::draw_text(mem, n, rc, c, DT_CENTER | DT_VCENTER | DT_SINGLELINE, cal.font_week);
+        let c = if i == 0 || i == 6 {
+            rgb(C_WEEKEND.0, C_WEEKEND.1, C_WEEKEND.2)
+        } else {
+            muted
+        };
+        gdi::draw_text(
+            mem,
+            n,
+            rc,
+            c,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            cal.font_week,
+        );
     }
 
     // 日期网格
@@ -2615,10 +3021,24 @@ unsafe fn cal_paint(hwnd: HWND) {
             None => continue,
         };
         let rc = cal_day_rect(idx);
-        let inner = RECT { left: rc.left + 3, top: rc.top + 3, right: rc.right - 3, bottom: rc.bottom - 3 };
+        let inner = RECT {
+            left: rc.left + 3,
+            top: rc.top + 3,
+            right: rc.right - 3,
+            bottom: rc.bottom - 3,
+        };
         if cal.hover == idx {
-            gdi::round_rect_aa(bits as *mut u32, cw, full, inner, 8.0,
-                rgb(C_HOVER.0, C_HOVER.1, C_HOVER.2), rgb(C_HOVER.0, C_HOVER.1, C_HOVER.2), 0.0, scale);
+            gdi::round_rect_aa(
+                bits as *mut u32,
+                cw,
+                full,
+                inner,
+                8.0,
+                rgb(C_HOVER.0, C_HOVER.1, C_HOVER.2),
+                rgb(C_HOVER.0, C_HOVER.1, C_HOVER.2),
+                0.0,
+                scale,
+            );
         }
         let is_sel = sel.is_some_and(|d| {
             d.year() == cal.view_year && d.month() == cal.view_month && d.day() == day
@@ -2628,8 +3048,14 @@ unsafe fn cal_paint(hwnd: HWND) {
             && today_d.day() == day;
         if is_sel {
             gdi::fill_ellipse_aa(bits as *mut u32, cw, full, inner, purple, scale);
-            gdi::draw_text(mem, &day.to_string(), rc, rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2),
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE, cal.font_day);
+            gdi::draw_text(
+                mem,
+                &day.to_string(),
+                rc,
+                rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                cal.font_day,
+            );
         } else {
             let c = if is_today {
                 purple
@@ -2638,8 +3064,14 @@ unsafe fn cal_paint(hwnd: HWND) {
             } else {
                 text
             };
-            gdi::draw_text(mem, &day.to_string(), rc, c,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE, cal.font_day);
+            gdi::draw_text(
+                mem,
+                &day.to_string(),
+                rc,
+                c,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                cal.font_day,
+            );
         }
     }
 
@@ -2647,19 +3079,39 @@ unsafe fn cal_paint(hwnd: HWND) {
     for (i, label) in ["今天", "不设日期"].iter().enumerate() {
         let rc = cal_footer_rect(i as i32);
         let hovered = cal.hover == CAL_HIT_TODAY + i as i32;
-        gdi::round_rect_aa(bits as *mut u32, cw, full, rc, 8.0,
+        gdi::round_rect_aa(
+            bits as *mut u32,
+            cw,
+            full,
+            rc,
+            8.0,
             rgb(C_CARD.0, C_CARD.1, C_CARD.2),
-            if hovered { purple } else { rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2) },
-            1.0, scale);
-        gdi::draw_text(mem, label, rc, if hovered { purple } else { muted },
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE, cal.font_week);
+            if hovered {
+                purple
+            } else {
+                rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2)
+            },
+            1.0,
+            scale,
+        );
+        gdi::draw_text(
+            mem,
+            label,
+            rc,
+            if hovered { purple } else { muted },
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            cal.font_week,
+        );
     }
 
     gdi::round_corner_alpha(bits as *mut u32, cw, ch, (12.0 * scale).round() as i32);
 
     let mut rc = RECT::default();
     let _ = GetWindowRect(hwnd, &mut rc);
-    let pt_dst = POINT { x: rc.left, y: rc.top };
+    let pt_dst = POINT {
+        x: rc.left,
+        y: rc.top,
+    };
     let pt_src = POINT { x: 0, y: 0 };
     let sz = SIZE { cx: cw, cy: ch };
     let blend = BLENDFUNCTION {
@@ -2734,7 +3186,7 @@ mod tests {
     fn input_scroll_keeps_caret_visible_for_long_text() {
         let visible = 190;
         let total = 80 * 15; // 80 个 15px 汉字 = 1200px
-        // 光标移到末尾：滚到最后，光标落在右边界内 2px
+                             // 光标移到末尾：滚到最后，光标落在右边界内 2px
         let scroll = compute_input_scroll(total, total, visible, 0);
         assert_eq!(scroll, total - visible + 2);
         assert!((0..=visible - 2).contains(&(total - scroll)));

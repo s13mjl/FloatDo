@@ -1,11 +1,13 @@
 //! GDI 绘制辅助函数（字体、颜色、圆角矩形、逐像素悬浮球、托盘图标）。
 //! 针对 windows crate 0.58 的实际 API 签名。
 
+use windows::core::w;
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO, HICON, UpdateLayeredWindow, ULW_ALPHA};
-use windows::core::w;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, UpdateLayeredWindow, HICON, ICONINFO, ULW_ALPHA,
+};
 
 #[inline]
 pub fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -15,14 +17,18 @@ pub fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 pub unsafe fn make_font(height: i32, bold: bool, strike: bool) -> HFONT {
     CreateFontW(
         height,
-        0, 0, 0,
+        0,
+        0,
+        0,
         if bold { 700 } else { 400 },
-        0, 0,
+        0,
+        0,
         if strike { 1 } else { 0 },
-        1,      // DEFAULT_CHARSET
-        0, 0,   // OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS
-        5,      // CLEARTYPE_QUALITY
-        0,      // DEFAULT_PITCH | FF_DONTCARE
+        1, // DEFAULT_CHARSET
+        0,
+        0, // OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS
+        5, // CLEARTYPE_QUALITY
+        0, // DEFAULT_PITCH | FF_DONTCARE
         w!("Microsoft YaHei"),
     )
 }
@@ -53,7 +59,12 @@ fn scaled_bounds(rect: RECT, clip: RECT, scale: f32) -> (i32, i32, i32, i32) {
     let t = rect.top.max(clip.top).max(0) as f32 * scale;
     let r = rect.right.min(clip.right) as f32 * scale;
     let b = rect.bottom.min(clip.bottom) as f32 * scale;
-    (l.floor() as i32, t.floor() as i32, r.ceil() as i32, b.ceil() as i32)
+    (
+        l.floor() as i32,
+        t.floor() as i32,
+        r.ceil() as i32,
+        b.ceil() as i32,
+    )
 }
 
 /// 逻辑坐标矩形 → 物理像素矩形（四舍五入，适合合成子图形）。
@@ -211,13 +222,15 @@ pub unsafe fn round_rect_aa(
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
             let idx = (y * stride + x) as usize;
-            let cov_out = edge_cov(sdf_round_rect(fx, fy, cx, cy, hw, hh, radius),
-                || sub_cov_round_rect(x as f32, y as f32, cx, cy, hw, hh, radius));
+            let cov_out = edge_cov(sdf_round_rect(fx, fy, cx, cy, hw, hh, radius), || {
+                sub_cov_round_rect(x as f32, y as f32, cx, cy, hw, hh, radius)
+            });
             if cov_out > 0.0 {
                 blend_px(px, idx, br, bg, bb, cov_out);
             }
-            let cov_in = edge_cov(sdf_round_rect(fx, fy, cx, cy, hw, hh, inner_r),
-                || sub_cov_round_rect(x as f32, y as f32, cx, cy, hw, hh, inner_r));
+            let cov_in = edge_cov(sdf_round_rect(fx, fy, cx, cy, hw, hh, inner_r), || {
+                sub_cov_round_rect(x as f32, y as f32, cx, cy, hw, hh, inner_r)
+            });
             if cov_in > 0.0 {
                 blend_px(px, idx, fr, fg, fb, cov_in);
             }
@@ -247,8 +260,9 @@ pub unsafe fn fill_ellipse_aa(
         for x in x0..x1 {
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
-            let cov = edge_cov(sdf_ellipse(fx, fy, cx, cy, rx, ry),
-                || sub_cov_ellipse(x as f32, y as f32, cx, cy, rx, ry));
+            let cov = edge_cov(sdf_ellipse(fx, fy, cx, cy, rx, ry), || {
+                sub_cov_ellipse(x as f32, y as f32, cx, cy, rx, ry)
+            });
             if cov > 0.0 {
                 blend_px(px, (y * stride + x) as usize, r, g, b, cov);
             }
@@ -281,8 +295,9 @@ pub unsafe fn stroke_ellipse_aa(
         for x in x0..x1 {
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
-            let cov = edge_cov(sdf_ellipse(fx, fy, cx, cy, prx, pry).abs() - half,
-                || sub_cov_ring(x as f32, y as f32, cx, cy, prx, pry, half));
+            let cov = edge_cov(sdf_ellipse(fx, fy, cx, cy, prx, pry).abs() - half, || {
+                sub_cov_ring(x as f32, y as f32, cx, cy, prx, pry, half)
+            });
             if cov > 0.0 {
                 blend_px(px, (y * stride + x) as usize, r, g, b, cov);
             }
@@ -408,10 +423,10 @@ pub unsafe fn blit_bgra(hdc: HDC, dst: RECT, px: &[u8], w: i32, h: i32) {
         let hdc_mem = CreateCompatibleDC(hdc_screen);
         let old = SelectObject(hdc_mem, hbmp);
         let blend = BLENDFUNCTION {
-            BlendOp: 0,       // AC_SRC_OVER
+            BlendOp: 0, // AC_SRC_OVER
             BlendFlags: 0,
             SourceConstantAlpha: 255,
-            AlphaFormat: 1,   // AC_SRC_ALPHA
+            AlphaFormat: 1, // AC_SRC_ALPHA
         };
         let dw = dst.right - dst.left;
         let dh = dst.bottom - dst.top;
@@ -600,13 +615,16 @@ pub unsafe fn push_layered_mem(hwnd: HWND, mem_dc: HDC, w: i32, h: i32) {
     // 用窗口当前位置作为 pt_dst，不要固定 (0,0)
     let mut rc = RECT::default();
     let _ = GetWindowRect(hwnd, &mut rc);
-    let pt_dst = POINT { x: rc.left, y: rc.top };
+    let pt_dst = POINT {
+        x: rc.left,
+        y: rc.top,
+    };
     let sz = SIZE { cx: w, cy: h };
     let blend = BLENDFUNCTION {
-        BlendOp: 0,       // AC_SRC_OVER
+        BlendOp: 0, // AC_SRC_OVER
         BlendFlags: 0,
         SourceConstantAlpha: 255,
-        AlphaFormat: 1,   // AC_SRC_ALPHA
+        AlphaFormat: 1, // AC_SRC_ALPHA
     };
     let _ = UpdateLayeredWindow(
         hwnd,
@@ -786,13 +804,30 @@ mod tests {
 
             let white = COLORREF(0x00FF_FFFF);
             let brush = CreateSolidBrush(white);
-            let full = RECT { left: 0, top: 0, right: 380, bottom: 550 };
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: 380,
+                bottom: 550,
+            };
             FillRect(mem, &full, brush);
             let _ = DeleteObject(brush);
 
             // 1) 文字：20px 逻辑字高在 150% 下应占约 30 物理像素高
-            let rc = RECT { left: 10, top: 10, right: 300, bottom: 40 };
-            draw_text(mem, "测试Ag", rc, COLORREF(0), DT_LEFT | DT_VCENTER | DT_SINGLELINE, font);
+            let rc = RECT {
+                left: 10,
+                top: 10,
+                right: 300,
+                bottom: 40,
+            };
+            draw_text(
+                mem,
+                "测试Ag",
+                rc,
+                COLORREF(0),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                font,
+            );
             let px = std::slice::from_raw_parts(bits as *const u32, 570 * 825);
             let mut min_y = i32::MAX;
             let mut max_y = -1;
@@ -819,7 +854,12 @@ mod tests {
                 p[2] = 255;
                 p[3] = 255;
             }
-            let dst = RECT { left: 100, top: 100, right: 124, bottom: 124 };
+            let dst = RECT {
+                left: 100,
+                top: 100,
+                right: 124,
+                bottom: 124,
+            };
             blit_bgra(mem, dst, &emoji, 24, 24);
             let mut min_x = i32::MAX;
             let mut min_y2 = i32::MAX;

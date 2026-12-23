@@ -97,7 +97,10 @@ pub unsafe fn valid_pos(pos: [i32; 2], w: i32, h: i32) -> Option<(i32, i32)> {
     }
     let work = mi.rcWork;
     // 只有窗口与工作区有实际交集才算可见位置
-    if rc.right <= work.left || rc.left >= work.right || rc.bottom <= work.top || rc.top >= work.bottom
+    if rc.right <= work.left
+        || rc.left >= work.right
+        || rc.bottom <= work.top
+        || rc.top >= work.bottom
     {
         return None;
     }

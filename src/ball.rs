@@ -3,13 +3,13 @@
 use crate::gdi;
 use crate::taskwin;
 use std::cell::Cell;
+use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
 
 pub const BALL_SIZE: i32 = 100;
 const TIMER_BREATH: usize = 1;
@@ -189,7 +189,11 @@ impl BallState {
             // 只创建一次离屏位图，供后续每一帧复用；尺寸按窗口实际 DPI 缩放
             let dpi = {
                 let d = GetDpiForWindow(hwnd);
-                if d == 0 { sys_dpi } else { d }
+                if d == 0 {
+                    sys_dpi
+                } else {
+                    d
+                }
             };
             st.rebuild_for_dpi(dpi);
             if st.size_px != init_size {
