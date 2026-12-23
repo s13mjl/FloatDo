@@ -21,7 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_V, VK_X, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 
 pub const WIN_W: i32 = 380;
 pub const WIN_H: i32 = 550;
@@ -698,6 +698,23 @@ pub fn tsf_end_composition(committed: Option<String>) {
     }
 }
 
+/// 数据落盘失败时弹窗提示，避免出现「界面显示成功、重启后任务消失」的静默失败。
+fn show_save_error(hwnd: HWND, err: &str) {
+    let text: Vec<u16> = format!("保存任务失败：{}\n\n请检查数据目录是否可写、磁盘是否已满。", err)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let title: Vec<u16> = "FloatDo".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
 /// 退出编辑/新建状态并清空输入框。
 fn clear_input(s: &mut TaskWinState) {
     ime_log(&format!("CLEAR_INPUT buf={:?} comp={:?}", s.input_buffer, s.comp_str));
@@ -1154,13 +1171,19 @@ unsafe extern "system" fn task_wndproc(
                 if p.y >= y0 && p.y <= y1 {
                     if p.x >= MARGIN_X + 15 && p.x <= MARGIN_X + 15 + 22 {
                         let id = task.id.clone();
-                        s.store.lock().unwrap().toggle(&id);
+                        let result = s.store.lock().unwrap().toggle(&id);
+                        if let Err(e) = result {
+                            show_save_error(hwnd, &e);
+                        }
                         InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
                     if p.x >= WIN_W - MARGIN_X - 24 - 12 && p.x <= WIN_W - MARGIN_X {
                         let id = task.id.clone();
-                        s.store.lock().unwrap().delete(&id);
+                        let result = s.store.lock().unwrap().delete(&id);
+                        if let Err(e) = result {
+                            show_save_error(hwnd, &e);
+                        }
                         if s.editing_id.as_deref() == Some(id.as_str()) {
                             clear_input(s);
                         }
@@ -1306,10 +1329,18 @@ unsafe extern "system" fn task_wndproc(
                     let mut store = s.store.lock().unwrap();
                     if is_undo { store.undo() } else { store.redo() }
                 };
-                if changed {
-                    let maxs = scroll_max(s.store.lock().unwrap().count(), list_top(s));
-                    s.scroll_y = s.scroll_y.clamp(0, maxs);
-                    InvalidateRect(hwnd, None, false);
+                match changed {
+                    Ok(true) => {
+                        let maxs = scroll_max(s.store.lock().unwrap().count(), list_top(s));
+                        s.scroll_y = s.scroll_y.clamp(0, maxs);
+                        InvalidateRect(hwnd, None, false);
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        // 内存里的任务已经变了，界面要刷新；同时提示落盘失败
+                        InvalidateRect(hwnd, None, false);
+                        show_save_error(hwnd, &e);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -1411,14 +1442,17 @@ unsafe extern "system" fn task_wndproc(
                             let date = s.input_date.clone();
                             let editing = s.editing_id.clone();
                             let priority = s.input_priority;
-                            let mut store = s.store.lock().unwrap();
-                            match editing {
-                                Some(id) => {
-                                    store.update(&id, &title, date.as_deref(), priority);
+                            let result = {
+                                let mut store = s.store.lock().unwrap();
+                                match editing {
+                                    Some(id) => store
+                                        .update(&id, &title, date.as_deref(), priority)
+                                        .map(|_| ()),
+                                    None => store.add(&title, date.as_deref(), priority).map(|_| ()),
                                 }
-                                None => {
-                                    store.add(&title, date.as_deref(), priority);
-                                }
+                            };
+                            if let Err(e) = result {
+                                show_save_error(hwnd, &e);
                             }
                         }
                         clear_input(s);

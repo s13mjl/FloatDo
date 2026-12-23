@@ -4,7 +4,7 @@
 use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Task {
@@ -80,22 +80,62 @@ impl TaskStore {
         store
     }
 
-    pub fn load(&mut self) {
-        let text = match fs::read_to_string(&self.file_path) {
-            Ok(t) => t,
-            Err(_) => {
-                self.tasks = Vec::new();
-                return;
-            }
-        };
-        self.tasks = serde_json::from_str(&text).unwrap_or_default();
+    fn backup_path(&self) -> PathBuf {
+        self.file_path.with_extension("txt.bak")
     }
 
-    pub fn save(&self) -> bool {
-        match serde_json::to_string_pretty(&self.tasks) {
-            Ok(text) => fs::write(&self.file_path, text).is_ok(),
-            Err(_) => false,
+    fn temp_path(&self) -> PathBuf {
+        self.file_path.with_extension("txt.tmp")
+    }
+
+    /// 读取并解析一个任务文件；不存在、读失败或不是合法 JSON 数组都返回 None。
+    /// 解析前去掉 UTF-8 BOM，兼容记事本另存为「UTF-8 带 BOM」的文件。
+    fn parse_tasks(path: &Path) -> Option<Vec<Task>> {
+        let text = fs::read_to_string(path).ok()?;
+        let text = text.trim_start_matches('\u{feff}');
+        serde_json::from_str::<Vec<Task>>(text).ok()
+    }
+
+    pub fn load(&mut self) {
+        self.tasks = Vec::new();
+        match Self::parse_tasks(&self.file_path) {
+            Some(tasks) => self.tasks = tasks,
+            None => {
+                // 主文件存在但解析失败：先改名保留现场，再回退到 .bak
+                if self.file_path.exists() {
+                    let ts = Local::now().format("%Y%m%d-%H%M%S");
+                    let corrupt = self
+                        .file_path
+                        .with_file_name(format!("tasks.corrupt-{}.txt", ts));
+                    let _ = fs::rename(&self.file_path, &corrupt);
+                }
+                if let Some(tasks) = Self::parse_tasks(&self.backup_path()) {
+                    self.tasks = tasks;
+                }
+            }
         }
+    }
+
+    /// 原子保存：先写临时文件，再把当前有效文件备份为 .bak，最后重命名替换。
+    /// 任一步失败都会返回可读的错误信息，调用方负责提示用户。
+    pub fn save(&self) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(&self.tasks).map_err(|e| e.to_string())?;
+        let tmp = self.temp_path();
+        fs::write(&tmp, &text).map_err(|e| format!("写入临时文件失败：{}", e))?;
+
+        // 只有当前主文件仍是有效 JSON 时才更新备份，避免用损坏文件盖掉可用备份
+        if Self::parse_tasks(&self.file_path).is_some() {
+            if let Err(e) = fs::copy(&self.file_path, self.backup_path()) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("备份任务文件失败：{}", e));
+            }
+        }
+
+        if let Err(e) = fs::rename(&tmp, &self.file_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("替换任务文件失败：{}", e));
+        }
+        Ok(())
     }
 
     /// 在修改任务前记录快照，供撤销使用。
@@ -107,27 +147,27 @@ impl TaskStore {
         self.redo_stack.clear();
     }
 
-    /// 撤销上一步修改；返回是否真的改变了数据。
-    pub fn undo(&mut self) -> bool {
+    /// 撤销上一步修改；Ok(true) 表示数据已改变，Err 表示已改内存但落盘失败。
+    pub fn undo(&mut self) -> Result<bool, String> {
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(std::mem::replace(&mut self.tasks, prev));
-            self.save();
-            return true;
+            self.save()?;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
-    /// 重做被撤销的修改；返回是否真的改变了数据。
-    pub fn redo(&mut self) -> bool {
+    /// 重做被撤销的修改；Ok(true) 表示数据已改变，Err 表示已改内存但落盘失败。
+    pub fn redo(&mut self) -> Result<bool, String> {
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(std::mem::replace(&mut self.tasks, next));
-            self.save();
-            return true;
+            self.save()?;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
-    pub fn add(&mut self, title: &str, due_date: Option<&str>, priority: u8) -> Task {
+    pub fn add(&mut self, title: &str, due_date: Option<&str>, priority: u8) -> Result<Task, String> {
         self.record();
         let now = chrono::Local::now();
         let task = Task {
@@ -139,30 +179,30 @@ impl TaskStore {
             priority: priority.min(2),
         };
         self.tasks.push(task.clone());
-        self.save();
-        task
+        self.save()?;
+        Ok(task)
     }
 
-    pub fn toggle(&mut self, id: &str) -> bool {
+    pub fn toggle(&mut self, id: &str) -> Result<bool, String> {
         if self.tasks.iter().any(|t| t.id == id) {
             self.record();
             if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
                 t.completed = !t.completed;
             }
-            self.save();
-            return true;
+            self.save()?;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
-    /// 修改已有任务的标题、日期与重要性；未找到返回 false。
+    /// 修改已有任务的标题、日期与重要性；未找到返回 Ok(false)。
     pub fn update(
         &mut self,
         id: &str,
         title: &str,
         due_date: Option<&str>,
         priority: u8,
-    ) -> bool {
+    ) -> Result<bool, String> {
         if self.tasks.iter().any(|t| t.id == id) {
             self.record();
             if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
@@ -170,18 +210,20 @@ impl TaskStore {
                 t.due_date = due_date.map(|d| d.to_string());
                 t.priority = priority.min(2);
             }
-            self.save();
-            return true;
+            self.save()?;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
-    pub fn delete(&mut self, id: &str) {
+    pub fn delete(&mut self, id: &str) -> Result<bool, String> {
         if self.tasks.iter().any(|t| t.id == id) {
             self.record();
             self.tasks.retain(|t| t.id != id);
-            self.save();
+            self.save()?;
+            return Ok(true);
         }
+        Ok(false)
     }
 
     pub fn count(&self) -> usize {
