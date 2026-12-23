@@ -438,7 +438,7 @@ impl ITfContextOwnerCompositionSink_Impl for Store_Impl {
             inner.comp_text.clear();
         }
         crate::taskwin::tsf_begin_composition();
-        crate::taskwin::ime_log("TSF start composition");
+        crate::taskwin::ime_log!("TSF start composition");
         // TRUE 表示组合串由应用程序显示，输入法不再自己画
         Ok(BOOL(1))
     }
@@ -453,7 +453,7 @@ impl ITfContextOwnerCompositionSink_Impl for Store_Impl {
             to_string(&inner.text)
         };
         crate::taskwin::tsf_update_composition(text.clone());
-        crate::taskwin::ime_log(&format!("TSF update comp_len={}", text.chars().count()));
+        crate::taskwin::ime_log!("TSF update comp_len={}", text.chars().count());
         Ok(())
     }
 
@@ -478,12 +478,12 @@ impl ITfContextOwnerCompositionSink_Impl for Store_Impl {
         } else {
             None
         };
-        crate::taskwin::ime_log(&format!(
+        crate::taskwin::ime_log!(
             "TSF end final_len={} pinyin_len={} committed={}",
             final_text.chars().count(),
             pinyin.chars().count(),
             committed.is_some()
-        ));
+        );
         crate::taskwin::tsf_end_composition(committed);
         Ok(())
     }
@@ -511,13 +511,13 @@ pub fn is_active() -> bool {
 pub unsafe fn init(hwnd: HWND) -> bool {
     let result = (|| -> Result<Handles> {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        crate::taskwin::ime_log(&format!("TSF step coinit hr={:?}", hr));
+        crate::taskwin::ime_log!("TSF step coinit hr={:?}", hr);
         let thread_mgr: ITfThreadMgr = CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
-        crate::taskwin::ime_log("TSF step thread_mgr");
+        crate::taskwin::ime_log!("TSF step thread_mgr");
         let client_id = thread_mgr.Activate()?;
-        crate::taskwin::ime_log("TSF step activate");
+        crate::taskwin::ime_log!("TSF step activate");
         let doc = thread_mgr.CreateDocumentMgr()?;
-        crate::taskwin::ime_log("TSF step docmgr");
+        crate::taskwin::ime_log!("TSF step docmgr");
         let store = Store {
             hwnd,
             inner: Mutex::new(Inner::default()),
@@ -532,14 +532,14 @@ pub unsafe fn init(hwnd: HWND) -> bool {
             &mut ctx,
             &mut cookie,
         )?;
-        crate::taskwin::ime_log("TSF step context");
+        crate::taskwin::ime_log!("TSF step context");
         let ctx = ctx.ok_or_else(|| Error::from_hresult(E_NOTIMPL))?;
         doc.Push(Some(&ctx))?;
-        crate::taskwin::ime_log("TSF step push");
+        crate::taskwin::ime_log!("TSF step push");
         thread_mgr.SetFocus(Some(&doc))?;
-        crate::taskwin::ime_log("TSF step focus");
+        crate::taskwin::ime_log!("TSF step focus");
         let source: ITfSource = ctx.cast()?;
-        crate::taskwin::ime_log("TSF step source");
+        crate::taskwin::ime_log!("TSF step source");
         let sink: ITfContextOwnerCompositionSink = unknown.cast()?;
         let sink_unknown: windows::core::IUnknown = sink.cast()?;
         let _ = source.AdviseSink(&ITfContextOwnerCompositionSink::IID, &sink_unknown);
@@ -555,11 +555,11 @@ pub unsafe fn init(hwnd: HWND) -> bool {
         Ok(h) => {
             *HANDLES.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
             ACTIVE.store(true, Ordering::Relaxed);
-            crate::taskwin::ime_log("TSF init ok");
+            crate::taskwin::ime_log!("TSF init ok");
             true
         }
         Err(e) => {
-            crate::taskwin::ime_log(&format!("TSF init failed: {}", e));
+            crate::taskwin::ime_log!("TSF init failed: {}", e);
             false
         }
     }

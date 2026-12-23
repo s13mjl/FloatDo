@@ -664,6 +664,21 @@ unsafe fn comp_width(s: &TaskWinState) -> i32 {
     }
 }
 
+/// 根据光标位置与当前滚动偏移计算新的水平滚动偏移（纯逻辑，便于单测）。
+/// 保证 caret_x 落在 [scroll, scroll + visible - 2] 内，且滚动不超过文本末尾。
+fn compute_input_scroll(caret_x: i32, total: i32, visible: i32, current: i32) -> i32 {
+    let visible = visible.max(1);
+    let max_scroll = (total - visible + 2).max(0);
+    let mut scroll = current.clamp(0, max_scroll);
+    if caret_x - scroll > visible - 2 {
+        scroll = caret_x - visible + 2;
+    }
+    if caret_x - scroll < 0 {
+        scroll = caret_x;
+    }
+    scroll.clamp(0, max_scroll)
+}
+
 /// 根据光标位置调整水平滚动偏移，保证光标（含组字串末尾）始终落在可见文本区内。
 fn update_input_scroll(s: &mut TaskWinState) {
     let txt = input_text_rect(s);
@@ -671,15 +686,7 @@ fn update_input_scroll(s: &mut TaskWinState) {
     let comp_w = unsafe { comp_width(s) };
     let caret_x = width_at(s, s.input_caret) + comp_w;
     let total = width_at(s, buf_char_count(&s.input_buffer)) + comp_w;
-    let max_scroll = (total - visible + 2).max(0);
-    let mut scroll = s.input_scroll_x.clamp(0, max_scroll);
-    if caret_x - scroll > visible - 2 {
-        scroll = caret_x - visible + 2;
-    }
-    if caret_x - scroll < 0 {
-        scroll = caret_x;
-    }
-    s.input_scroll_x = scroll.clamp(0, max_scroll);
+    s.input_scroll_x = compute_input_scroll(caret_x, total, visible, s.input_scroll_x);
 }
 
 const MAX_INPUT_HISTORY: usize = 100;
@@ -779,22 +786,12 @@ unsafe fn delete_selection(s: &mut TaskWinState) -> bool {
     false
 }
 
-/// 把输入框内的鼠标 x 坐标（逻辑像素）换算成最接近的字符位置。
-/// 使用缓存的字符宽度表做二分查找，拖选时 O(log n)，不再每次鼠标事件都 O(n²) 量文本。
-unsafe fn caret_from_x(s: &TaskWinState, x: i32) -> usize {
-    let txt = input_text_rect(s);
-    let local = x - txt.left + s.input_scroll_x;
-    if local <= 0 {
+/// 在字符前缀宽度表上做二分查找，返回最接近 local（逻辑像素）的字符边界。
+fn caret_from_widths(widths: &[i32], local: i32) -> usize {
+    let n = widths.len().saturating_sub(1);
+    if n == 0 || local <= 0 {
         return 0;
     }
-    let n = buf_char_count(&s.input_buffer);
-    let fallback;
-    let widths: &[i32] = if s.input_widths.len() == n + 1 {
-        &s.input_widths
-    } else {
-        fallback = measure_input_widths(s);
-        &fallback
-    };
     if local >= widths[n] {
         return n;
     }
@@ -817,6 +814,22 @@ unsafe fn caret_from_x(s: &TaskWinState, x: i32) -> usize {
         }
     }
     lo
+}
+
+/// 把输入框内的鼠标 x 坐标（逻辑像素）换算成最接近的字符位置。
+/// 使用缓存的字符宽度表做二分查找，拖选时 O(log n)，不再每次鼠标事件都 O(n²) 量文本。
+unsafe fn caret_from_x(s: &TaskWinState, x: i32) -> usize {
+    let txt = input_text_rect(s);
+    let local = x - txt.left + s.input_scroll_x;
+    let n = buf_char_count(&s.input_buffer);
+    let fallback;
+    let widths: &[i32] = if s.input_widths.len() == n + 1 {
+        &s.input_widths
+    } else {
+        fallback = measure_input_widths(s);
+        &fallback
+    };
+    caret_from_widths(widths, local)
 }
 
 /// 剪切板文本格式（CF_UNICODETEXT）。
@@ -878,9 +891,9 @@ unsafe fn clipboard_set_text(text: &str) -> bool {
 // ---------- 文本度量与输入法 ----------
 
 /// 输入法诊断日志：仅 debug 构建且设置环境变量 FLOATDO_IME_LOG=1 时启用。
-/// 只记录事件类型与长度，绝不写入用户输入文本；release 构建下函数体被编译为空，零开销。
+/// 只记录事件类型与长度，绝不写入用户输入文本；release 构建下宏展开为空，连格式化都不执行。
 #[cfg(debug_assertions)]
-pub(crate) fn ime_log(msg: &str) {
+pub(crate) fn ime_log_write(msg: &str) {
     use std::io::Write;
     if std::env::var_os("FLOATDO_IME_LOG").is_none() {
         return;
@@ -891,9 +904,18 @@ pub(crate) fn ime_log(msg: &str) {
     }
 }
 
-/// release 构建不产生任何输入法诊断日志。
+#[cfg(debug_assertions)]
+macro_rules! ime_log {
+    ($($arg:tt)*) => { $crate::taskwin::ime_log_write(&format!($($arg)*)) };
+}
+
+/// release 构建下日志宏编译为空，不产生任何代码或字符串。
 #[cfg(not(debug_assertions))]
-pub(crate) fn ime_log(_msg: &str) {}
+macro_rules! ime_log {
+    ($($arg:tt)*) => {};
+}
+
+pub(crate) use ime_log;
 
 /// 启动时清掉旧版本遗留的输入法调试日志（其中可能含有明文任务标题）。
 pub fn cleanup_ime_log() {
@@ -1097,11 +1119,11 @@ fn show_save_error(hwnd: HWND, err: &str) {
 
 /// 退出编辑/新建状态并清空输入框。
 fn clear_input(s: &mut TaskWinState) {
-    ime_log(&format!(
+    ime_log!(
         "CLEAR_INPUT buf_len={} comp_len={}",
         s.input_buffer.chars().count(),
         s.comp_str.chars().count()
-    ));
+    );
     s.input_buffer.clear();
     s.input_widths = vec![0];
     s.input_scroll_x = 0;
@@ -1200,13 +1222,17 @@ fn cal_days_in_month(year: i32, month: u32) -> i32 {
 }
 
 /// 网格位置对应的日期（不在本月的格子返回 None）。
-fn cal_day_at(cal: &CalState, idx: i32) -> Option<u32> {
-    let day = idx - cal_first_weekday(cal.view_year, cal.view_month) + 1;
-    if (1..=cal_days_in_month(cal.view_year, cal.view_month)).contains(&day) {
+fn cal_day_at_index(year: i32, month: u32, idx: i32) -> Option<u32> {
+    let day = idx - cal_first_weekday(year, month) + 1;
+    if (1..=cal_days_in_month(year, month)).contains(&day) {
         Some(day as u32)
     } else {
         None
     }
+}
+
+fn cal_day_at(cal: &CalState, idx: i32) -> Option<u32> {
+    cal_day_at_index(cal.view_year, cal.view_month, idx)
 }
 
 fn cal_hit(cal: &CalState, p: POINT) -> i32 {
@@ -1429,7 +1455,7 @@ unsafe extern "system" fn task_wndproc(
         }
         // 组合串由输入框内嵌绘制，隐藏系统自带的组合窗口（候选框仍正常显示）
         WM_IME_SETCONTEXT => {
-            ime_log(&format!("SETCONTEXT w={} l={:#x}", wparam.0, lparam.0 as u32));
+            ime_log!("SETCONTEXT w={} l={:#x}", wparam.0, lparam.0 as u32);
             let lp = LPARAM((lparam.0 as usize & !(ISC_SHOWUICOMPOSITIONWINDOW as usize)) as isize);
             DefWindowProcW(hwnd, msg, wparam, lp)
         }
@@ -1441,11 +1467,11 @@ unsafe extern "system" fn task_wndproc(
             s.composing = true;
             // 组字开始就删除选中的文本（与普通编辑框一致）
             delete_selection(s);
-            ime_log(&format!(
+            ime_log!(
                 "START visible={} comp_len={}",
                 s.input_visible,
                 s.comp_str.chars().count()
-            ));
+            );
             if s.input_visible {
                 invalidate_input(hwnd);
                 let _ = UpdateWindow(hwnd);
@@ -1467,11 +1493,11 @@ unsafe extern "system" fn task_wndproc(
             let mut read_comp = false;   // 成功读取到组合串
             if s.input_visible {
                 let himc = ImmGetContext(hwnd);
-                ime_log(&format!("COMP flags={:#x} himc_invalid={} vis={}", flags, himc.is_invalid(), s.input_visible));
+                ime_log!("COMP flags={:#x} himc_invalid={} vis={}", flags, himc.is_invalid(), s.input_visible);
                 if !himc.is_invalid() {
                     if flags & GCS_RESULTSTR.0 != 0 {
                         if let Some(text) = ime_string(himc, GCS_RESULTSTR) {
-                            ime_log(&format!("COMP result_len={}", text.chars().count()));
+                            ime_log!("COMP result_len={}", text.chars().count());
                             input_record(s);
                             delete_selection(s);
                             for ch in text.chars() {
@@ -1489,19 +1515,19 @@ unsafe extern "system" fn task_wndproc(
                     }
                     if flags & GCS_COMPSTR.0 != 0 && !handled {
                         if let Some(text) = ime_string(himc, GCS_COMPSTR) {
-                            ime_log(&format!("COMP comp_len={}", text.chars().count()));
+                            ime_log!("COMP comp_len={}", text.chars().count());
                             s.comp_str = text;
                             read_comp = true;
                         }
                     }
                     let _ = ImmReleaseContext(hwnd, himc);
                     s.composing = !s.comp_str.is_empty();
-                    ime_log(&format!(
+                    ime_log!(
                         "COMP after buf_len={} comp_len={} composing={}",
                         s.input_buffer.chars().count(),
                         s.comp_str.chars().count(),
                         s.composing
-                    ));
+                    );
                     if s.input_visible {
                         position_ime_window(hwnd, s);
                         invalidate_input(hwnd);
@@ -1528,11 +1554,11 @@ unsafe extern "system" fn task_wndproc(
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             let s = st();
-            ime_log(&format!(
+            ime_log!(
                 "END buf_len={} comp_len={}",
                 s.input_buffer.chars().count(),
                 s.comp_str.chars().count()
-            ));
+            );
             s.composing = false;
             s.comp_str.clear();
             if s.input_visible {
@@ -1933,12 +1959,12 @@ unsafe extern "system" fn task_wndproc(
         WM_CHAR => {
             let s = st();
             if s.input_visible {
-                ime_log(&format!(
+                ime_log!(
                     "CHAR composing={} comp_len={} buf_len={}",
                     s.composing,
                     s.comp_str.chars().count(),
                     s.input_buffer.chars().count()
-                ));
+                );
                 // 只有在真正拿到输入法组合串（可内嵌显示）时才屏蔽直接字符；
                 // 部分输入法（如微软拼音的 IMM 兼容模式）不会给组合串，而是把
                 // 拼音字母直接作为 WM_CHAR 发过来，此时必须照常写入输入框，
@@ -2659,4 +2685,111 @@ unsafe fn cal_paint(hwnd: HWND) {
     let _ = DeleteDC(mem);
     ReleaseDC(None, screen);
     let _ = EndPaint(hwnd, &ps);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buf_editing_handles_chinese_and_ascii_by_char_index() {
+        let mut buf = String::new();
+        buf_insert(&mut buf, 0, '你');
+        buf_insert(&mut buf, 1, 'a');
+        buf_insert(&mut buf, 2, '好');
+        assert_eq!(buf, "你a好");
+        assert_eq!(buf_char_count(&buf), 3);
+        assert_eq!(buf_byte_index(&buf, 2), 4);
+
+        buf_remove_before(&mut buf, 2);
+        assert_eq!(buf, "你好");
+        buf_remove_at(&mut buf, 0);
+        assert_eq!(buf, "好");
+        buf_remove_before(&mut buf, 0);
+        buf_remove_at(&mut buf, 5);
+        assert_eq!(buf, "好");
+    }
+
+    #[test]
+    fn word_boundaries_and_word_selection() {
+        let buf = "周五前把 Q3 财报 确认";
+        // 字符下标：周0 五1 前2 把3 空格4 Q5 3=6 空格7 财8 报9 空格10 确11 认12
+        // Ctrl+Backspace：删除「确认」
+        assert_eq!(word_boundary_before(buf, buf_char_count(buf)), 11);
+        // 跳过空格后删除「财报」
+        assert_eq!(word_boundary_before(buf, 11), 8);
+
+        let chars: Vec<char> = buf.chars().collect();
+        let q3_pos = chars.iter().position(|&c| c == 'Q').unwrap();
+        assert_eq!(word_range_at(buf, q3_pos), (5, 7));
+        let cai_pos = chars.iter().position(|&c| c == '财').unwrap();
+        assert_eq!(word_range_at(buf, cai_pos), (8, 10));
+        // 空格等非单词字符：只选中自身
+        assert_eq!(word_range_at(buf, 4), (4, 5));
+        assert_eq!(word_range_at(buf, buf_char_count(buf)), (13, 13));
+        assert_eq!(word_range_at("", 0), (0, 0));
+    }
+
+    #[test]
+    fn input_scroll_keeps_caret_visible_for_long_text() {
+        let visible = 190;
+        let total = 80 * 15; // 80 个 15px 汉字 = 1200px
+        // 光标移到末尾：滚到最后，光标落在右边界内 2px
+        let scroll = compute_input_scroll(total, total, visible, 0);
+        assert_eq!(scroll, total - visible + 2);
+        assert!((0..=visible - 2).contains(&(total - scroll)));
+
+        // 光标回到开头：滚动归零
+        let scroll = compute_input_scroll(0, total, visible, scroll);
+        assert_eq!(scroll, 0);
+
+        // 光标移到中间（第 40 个字开头，600px）：必须进入可见区
+        let scroll = compute_input_scroll(600, total, visible, 0);
+        assert!((0..=visible - 2).contains(&(600 - scroll)));
+        assert!(scroll <= (total - visible + 2).max(0));
+
+        // 文本不长于可见区：永远不滚动
+        assert_eq!(compute_input_scroll(90, 90, visible, 0), 0);
+        assert_eq!(compute_input_scroll(90, 90, visible, 50), 0);
+    }
+
+    #[test]
+    fn caret_lookup_uses_cached_prefix_widths() {
+        let widths: Vec<i32> = (0..=80).map(|i| i * 10).collect();
+        assert_eq!(caret_from_widths(&widths, -5), 0);
+        assert_eq!(caret_from_widths(&widths, 0), 0);
+        // 落在相邻字符正中间：归左边界
+        assert_eq!(caret_from_widths(&widths, 5), 0);
+        // 越过中点：归右边界
+        assert_eq!(caret_from_widths(&widths, 6), 1);
+        assert_eq!(caret_from_widths(&widths, 795), 79);
+        assert_eq!(caret_from_widths(&widths, 800), 80);
+        assert_eq!(caret_from_widths(&widths, 5000), 80);
+        assert_eq!(caret_from_widths(&[0], 10), 0);
+    }
+
+    #[test]
+    fn calendar_helpers() {
+        assert_eq!(cal_first_weekday(2026, 12), 2); // 2026-12-01 是周二
+        assert_eq!(cal_days_in_month(2024, 2), 29); // 闰年
+        assert_eq!(cal_days_in_month(2025, 2), 28);
+        assert_eq!(cal_days_in_month(2026, 12), 31);
+        assert_eq!(cal_day_at_index(2026, 12, 0), None);
+        assert_eq!(cal_day_at_index(2026, 12, 1), None);
+        assert_eq!(cal_day_at_index(2026, 12, 2), Some(1));
+        assert_eq!(cal_day_at_index(2026, 12, 32), Some(31));
+        assert_eq!(cal_day_at_index(2026, 12, 33), None);
+    }
+
+    #[test]
+    fn dpi_helpers_convert_logical_and_physical_pixels() {
+        assert_eq!(phys_px(380, 1.0), 380);
+        assert_eq!(phys_px(380, 1.5), 570);
+        assert_eq!(phys_px(550, 1.25), 688);
+        assert_eq!(phys_px(CAL_W, 2.0), CAL_W * 2);
+        let p = to_logical(POINT { x: 570, y: 825 }, 1.5);
+        assert_eq!((p.x, p.y), (380, 550));
+        let p = to_logical(POINT { x: 100, y: 100 }, 1.0);
+        assert_eq!((p.x, p.y), (100, 100));
+    }
 }
