@@ -4,6 +4,26 @@ fn main() {
     res.set("FileDescription", "FloatDo 待办");
     res.set("ProductName", "FloatDo");
     res.set("OriginalFilename", "floatdo_native.exe");
+    // 声明 PerMonitorV2 DPI 感知：高缩放屏幕下由程序自己按 DPI 绘制，避免系统位图拉伸发虚
+    res.set_manifest(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="FloatDo" version="1.0.0.0" processorArchitecture="*"/>
+  <description>FloatDo</description>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
+"#,
+    );
     if let Err(e) = res.compile() {
         eprintln!("winres error: {}", e);
     }

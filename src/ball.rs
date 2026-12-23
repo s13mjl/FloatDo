@@ -5,6 +5,7 @@ use crate::taskwin;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
@@ -49,6 +50,10 @@ pub struct BallState {
     pub breath_dir: f32,
     pub anim_scale: f32,
     pub anim_target: f32,
+    /// 当前显示器 DPI、缩放比例与物理像素尺寸（逻辑尺寸恒为 BALL_SIZE）。
+    pub dpi: u32,
+    pub scale: f32,
+    pub size_px: i32,
     /// 复用的离屏位图与内存 DC：每帧只重写像素，不再反复创建 / 销毁 DIB。
     pub mem_dc: HDC,
     pub dib_bits: *mut core::ffi::c_void,
@@ -59,13 +64,38 @@ pub struct BallState {
 impl BallState {
     /// 把当前呼吸 / 缩放状态渲染进复用 DIB 并推送到分层窗口。
     pub unsafe fn render_frame(&self) {
+        if self.dib_bits.is_null() {
+            return;
+        }
         gdi::render_ball_into(
             self.dib_bits as *mut u32,
-            BALL_SIZE,
+            self.size_px,
             self.breath,
             self.anim_scale,
         );
-        gdi::push_layered_mem(self.hwnd, self.mem_dc, BALL_SIZE, BALL_SIZE);
+        gdi::push_layered_mem(self.hwnd, self.mem_dc, self.size_px, self.size_px);
+    }
+
+    /// 按新 DPI 重建离屏位图：像素尺寸随缩放变化，渲染函数按 size/100 等比放大。
+    unsafe fn rebuild_for_dpi(&mut self, dpi: u32) {
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let scale = dpi as f32 / 96.0;
+        let size_px = (BALL_SIZE as f32 * scale).ceil() as i32;
+        let screen = GetDC(None);
+        let pair = gdi::make_dib_pair(screen, size_px, size_px);
+        ReleaseDC(None, screen);
+        let Some((bmp, bits)) = pair else {
+            return;
+        };
+        SelectObject(self.mem_dc, bmp);
+        if !self._dib_bmp.is_invalid() {
+            let _ = DeleteObject(self._dib_bmp);
+        }
+        self._dib_bmp = bmp;
+        self.dib_bits = bits;
+        self.dpi = dpi;
+        self.scale = scale;
+        self.size_px = size_px;
     }
 }
 
@@ -87,9 +117,13 @@ impl BallState {
             };
             RegisterClassExW(&wc);
 
+            // 按系统 DPI 估算物理尺寸，用于还原保存的位置
+            let sys_dpi = GetDpiForSystem().max(96);
+            let scale0 = sys_dpi as f32 / 96.0;
+            let init_size = (BALL_SIZE as f32 * scale0).ceil() as i32;
             // 还原上次记住的位置；坐标失效时回退默认 (100, 100)
             let (ball_x, ball_y) = crate::settings::ball_pos()
-                .and_then(|p| crate::settings::valid_pos(p, BALL_SIZE, BALL_SIZE))
+                .and_then(|p| crate::settings::valid_pos(p, init_size, init_size))
                 .unwrap_or((100, 100));
 
             let hwnd = CreateWindowExW(
@@ -97,11 +131,15 @@ impl BallState {
                 class,
                 w!("FloatDo"),
                 WS_POPUP,
-                ball_x, ball_y, BALL_SIZE, BALL_SIZE,
+                ball_x, ball_y, init_size, init_size,
                 None, None,
                 GetModuleHandleW(None).unwrap(),
                 None,
             ).unwrap();
+
+            let screen = GetDC(None);
+            let mem_dc = CreateCompatibleDC(screen);
+            ReleaseDC(None, screen);
 
             let st = Box::leak(Box::new(BallState {
                 hwnd,
@@ -112,30 +150,32 @@ impl BallState {
                 breath_dir: 1.0,
                 anim_scale: 1.0,
                 anim_target: 1.0,
-                mem_dc: HDC::default(),
+                dpi: 96,
+                scale: 1.0,
+                size_px: init_size,
+                mem_dc,
                 dib_bits: std::ptr::null_mut(),
                 _dib_bmp: HBITMAP::default(),
             }));
             BALL = st;
 
-            // 只创建一次离屏位图，供后续每一帧复用
-            let screen = GetDC(None);
-            let mut bmi = BITMAPINFO::default();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = BALL_SIZE;
-            bmi.bmiHeader.biHeight = -BALL_SIZE; // 自上而下
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
-            let mut dib_bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let dib_bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut dib_bits, None, 0)
-                .unwrap_or_default();
-            let mem_dc = CreateCompatibleDC(screen);
-            SelectObject(mem_dc, dib_bmp);
-            ReleaseDC(None, screen);
-            st.dib_bits = dib_bits;
-            st._dib_bmp = dib_bmp;
-            st.mem_dc = mem_dc;
+            // 只创建一次离屏位图，供后续每一帧复用；尺寸按窗口实际 DPI 缩放
+            let dpi = {
+                let d = GetDpiForWindow(hwnd);
+                if d == 0 { sys_dpi } else { d }
+            };
+            st.rebuild_for_dpi(dpi);
+            if st.size_px != init_size {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    st.size_px,
+                    st.size_px,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
 
             // 只保留呼吸定时器；不再挂一个 16ms 什么也不做的空转定时器
             SetTimer(hwnd, TIMER_BREATH, 50, None);
@@ -154,6 +194,28 @@ unsafe extern "system" fn ball_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        // 悬浮球被拖到不同缩放比例的显示器：按新 DPI 重建位图并跟随系统建议位置
+        WM_DPICHANGED => {
+            let st = &mut *BALL;
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            let suggested = lparam.0 as *const RECT;
+            st.rebuild_for_dpi(dpi);
+            let sz = st.size_px;
+            let (x, y) = if suggested.is_null() {
+                (0, 0)
+            } else {
+                let rc = *suggested;
+                (rc.left, rc.top)
+            };
+            let flags = if suggested.is_null() {
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+            } else {
+                SWP_NOZORDER | SWP_NOACTIVATE
+            };
+            let _ = SetWindowPos(hwnd, None, x, y, sz, sz, flags);
+            let _ = st.render_frame();
+            LRESULT(0)
+        }
         WM_TIMER => {
             let id = wparam.0;
             let st = &mut *BALL;

@@ -46,7 +46,29 @@ pub unsafe fn draw_text(
     SelectObject(hdc, old);
 }
 
+/// 逻辑坐标矩形 → 物理像素扫描范围（外扩取整，保证抗锯齿边缘完整）。
+#[inline]
+fn scaled_bounds(rect: RECT, clip: RECT, scale: f32) -> (i32, i32, i32, i32) {
+    let l = rect.left.max(clip.left).max(0) as f32 * scale;
+    let t = rect.top.max(clip.top).max(0) as f32 * scale;
+    let r = rect.right.min(clip.right) as f32 * scale;
+    let b = rect.bottom.min(clip.bottom) as f32 * scale;
+    (l.floor() as i32, t.floor() as i32, r.ceil() as i32, b.ceil() as i32)
+}
+
+/// 逻辑坐标矩形 → 物理像素矩形（四舍五入，适合合成子图形）。
+#[inline]
+fn scale_rect(rect: RECT, scale: f32) -> RECT {
+    RECT {
+        left: (rect.left as f32 * scale).round() as i32,
+        top: (rect.top as f32 * scale).round() as i32,
+        right: (rect.right as f32 * scale).round() as i32,
+        bottom: (rect.bottom as f32 * scale).round() as i32,
+    }
+}
+
 /// 抗锯齿圆角矩形描边（只画轮廓，不填充内部）。只扫描边缘附近像素，开销很小。
+/// rect / radius / width 为逻辑坐标，scale 为 DPI 缩放比例。
 pub unsafe fn stroke_round_rect_aa(
     px: *mut u32,
     stride: i32,
@@ -55,19 +77,22 @@ pub unsafe fn stroke_round_rect_aa(
     radius: f32,
     width: f32,
     color: COLORREF,
+    scale: f32,
 ) {
-    let x0 = rect.left.max(clip.left).max(0);
-    let y0 = rect.top.max(clip.top).max(0);
-    let x1 = rect.right.min(clip.right);
-    let y1 = rect.bottom.min(clip.bottom);
+    let (x0, y0, x1, y1) = scaled_bounds(rect, clip, scale);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let cx = (rect.left + rect.right) as f32 * 0.5;
-    let cy = (rect.top + rect.bottom) as f32 * 0.5;
-    let hw = ((rect.right - rect.left) as f32 * 0.5 - radius).max(0.0);
-    let hh = ((rect.bottom - rect.top) as f32 * 0.5 - radius).max(0.0);
-    let half = width * 0.5;
+    let rl = rect.left as f32 * scale;
+    let rt = rect.top as f32 * scale;
+    let rr = rect.right as f32 * scale;
+    let rb = rect.bottom as f32 * scale;
+    let radius = radius * scale;
+    let half = width * scale * 0.5;
+    let cx = (rl + rr) * 0.5;
+    let cy = (rt + rb) * 0.5;
+    let hw = ((rr - rl) * 0.5 - radius).max(0.0);
+    let hh = ((rb - rt) * 0.5 - radius).max(0.0);
     let (r, g, b) = unpack(color);
 
     let plot = |x: i32, y: i32| {
@@ -79,12 +104,16 @@ pub unsafe fn stroke_round_rect_aa(
     };
 
     // 上下按圆角半径扫描整行，中间行只扫左右两条窄带，避免遍历整窗
+    let pl = rl.floor() as i32;
+    let pt = rt.floor() as i32;
+    let pr = rr.ceil() as i32;
+    let pb = rb.ceil() as i32;
     let band = (half + 1.0).ceil() as i32;
     let arc = radius.ceil() as i32 + band;
-    let top_end = (rect.top + arc).clamp(y0, y1);
-    let bot_start = (rect.bottom - arc).clamp(top_end, y1);
-    let left_end = (rect.left + band).clamp(x0, x1);
-    let right_start = (rect.right - band).clamp(left_end, x1);
+    let top_end = (pt + arc).clamp(y0, y1);
+    let bot_start = (pb - arc).clamp(top_end, y1);
+    let left_end = (pl + band).clamp(x0, x1);
+    let right_start = (pr - band).clamp(left_end, x1);
 
     for y in y0..top_end {
         for x in x0..x1 {
@@ -114,7 +143,9 @@ pub unsafe fn draw_bang_aa(
     clip: RECT,
     rect: RECT,
     color: COLORREF,
+    scale: f32,
 ) {
+    let rect = scale_rect(rect, scale);
     let unit = (rect.bottom - rect.top) as f32 / 18.0;
     // 竖条与圆点共用同一个整数中心，避免取整误差造成圆点偏左
     let cx = (rect.left + rect.right) / 2;
@@ -126,7 +157,7 @@ pub unsafe fn draw_bang_aa(
         right: cx + half,
         bottom: cy + (0.6 * unit).round() as i32,
     };
-    round_rect_aa(px, stride, clip, bar, half as f32, color, color, 0.0);
+    round_rect_aa(px, stride, clip, bar, half as f32, color, color, 0.0, 1.0);
 
     let dot_cy = cy + (4.6 * unit).round() as i32;
     let dot = RECT {
@@ -135,7 +166,7 @@ pub unsafe fn draw_bang_aa(
         right: cx + half,
         bottom: dot_cy + half,
     };
-    fill_ellipse_aa(px, stride, clip, dot, color);
+    fill_ellipse_aa(px, stride, clip, dot, color, 1.0);
 }
 
 /// 在指定坐标绘制单行文本（不做矩形裁剪，适合按字节宽精确定位的短文本）。
@@ -148,7 +179,7 @@ pub unsafe fn text_out(hdc: HDC, text: &str, x: i32, y: i32, color: COLORREF, fo
     SelectObject(hdc, old);
 }
 
-/// 填充 + 描边的抗锯齿圆角矩形（逐像素写入 DIB，clip 为裁剪区域）。
+/// 填充 + 描边的抗锯齿圆角矩形（逐像素写入 DIB，clip 为逻辑坐标裁剪区域）。
 pub unsafe fn round_rect_aa(
     px: *mut u32,
     stride: i32,
@@ -158,15 +189,18 @@ pub unsafe fn round_rect_aa(
     fill: COLORREF,
     border: COLORREF,
     border_w: f32,
+    scale: f32,
 ) {
-    let x0 = rect.left.max(clip.left).max(0);
-    let y0 = rect.top.max(clip.top).max(0);
-    let x1 = rect.right.min(clip.right);
-    let y1 = rect.bottom.min(clip.bottom);
-    let cx = (rect.left + rect.right) as f32 * 0.5;
-    let cy = (rect.top + rect.bottom) as f32 * 0.5;
-    let hw = ((rect.right - rect.left) as f32 * 0.5 - radius).max(0.0);
-    let hh = ((rect.bottom - rect.top) as f32 * 0.5 - radius).max(0.0);
+    let (x0, y0, x1, y1) = scaled_bounds(rect, clip, scale);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let radius = radius * scale;
+    let border_w = border_w * scale;
+    let cx = (rect.left as f32 + rect.right as f32) * 0.5 * scale;
+    let cy = (rect.top as f32 + rect.bottom as f32) * 0.5 * scale;
+    let hw = ((rect.right - rect.left) as f32 * 0.5 * scale - radius).max(0.0);
+    let hh = ((rect.bottom - rect.top) as f32 * 0.5 * scale - radius).max(0.0);
     let inner_r = (radius - border_w).max(0.0);
     let (br, bg, bb) = unpack(border);
     let (fr, fg, fb) = unpack(fill);
@@ -190,15 +224,22 @@ pub unsafe fn round_rect_aa(
 }
 
 /// 抗锯齿填充椭圆。
-pub unsafe fn fill_ellipse_aa(px: *mut u32, stride: i32, clip: RECT, rect: RECT, color: COLORREF) {
-    let x0 = rect.left.max(clip.left).max(0);
-    let y0 = rect.top.max(clip.top).max(0);
-    let x1 = rect.right.min(clip.right);
-    let y1 = rect.bottom.min(clip.bottom);
-    let cx = (rect.left + rect.right) as f32 * 0.5;
-    let cy = (rect.top + rect.bottom) as f32 * 0.5;
-    let rx = (rect.right - rect.left) as f32 * 0.5;
-    let ry = (rect.bottom - rect.top) as f32 * 0.5;
+pub unsafe fn fill_ellipse_aa(
+    px: *mut u32,
+    stride: i32,
+    clip: RECT,
+    rect: RECT,
+    color: COLORREF,
+    scale: f32,
+) {
+    let (x0, y0, x1, y1) = scaled_bounds(rect, clip, scale);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let cx = (rect.left as f32 + rect.right as f32) * 0.5 * scale;
+    let cy = (rect.top as f32 + rect.bottom as f32) * 0.5 * scale;
+    let rx = (rect.right - rect.left) as f32 * 0.5 * scale;
+    let ry = (rect.bottom - rect.top) as f32 * 0.5 * scale;
     let (r, g, b) = unpack(color);
     for y in y0..y1 {
         for x in x0..x1 {
@@ -221,17 +262,18 @@ pub unsafe fn stroke_ellipse_aa(
     rect: RECT,
     width: f32,
     color: COLORREF,
+    scale: f32,
 ) {
     // 椭圆矩形即描边外缘：路径半径向内收一半笔宽，与 GDI 画笔的绘制范围一致
-    let half = width * 0.5;
-    let x0 = rect.left.max(clip.left).max(0);
-    let y0 = rect.top.max(clip.top).max(0);
-    let x1 = rect.right.min(clip.right);
-    let y1 = rect.bottom.min(clip.bottom);
-    let cx = (rect.left + rect.right) as f32 * 0.5;
-    let cy = (rect.top + rect.bottom) as f32 * 0.5;
-    let prx = ((rect.right - rect.left) as f32 * 0.5 - half).max(1.0);
-    let pry = ((rect.bottom - rect.top) as f32 * 0.5 - half).max(1.0);
+    let (x0, y0, x1, y1) = scaled_bounds(rect, clip, scale);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let half = width * scale * 0.5;
+    let cx = (rect.left as f32 + rect.right as f32) * 0.5 * scale;
+    let cy = (rect.top as f32 + rect.bottom as f32) * 0.5 * scale;
+    let prx = ((rect.right - rect.left) as f32 * 0.5 * scale - half).max(1.0);
+    let pry = ((rect.bottom - rect.top) as f32 * 0.5 * scale - half).max(1.0);
     let (r, g, b) = unpack(color);
     for y in y0..y1 {
         for x in x0..x1 {
@@ -433,11 +475,17 @@ pub unsafe fn draw_chevron_aa(
     point_left: bool,
     width: f32,
     color: COLORREF,
+    scale: f32,
 ) {
-    let cx = (rect.left + rect.right) as f32 * 0.5;
-    let cy = (rect.top + rect.bottom) as f32 * 0.5;
-    let half_h = 7.5;
-    let half_w = 5.0;
+    let (x0, y0, x1, y1) = scaled_bounds(rect, clip, scale);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let cx = (rect.left as f32 + rect.right as f32) * 0.5 * scale;
+    let cy = (rect.top as f32 + rect.bottom as f32) * 0.5 * scale;
+    let half_h = 7.5 * scale;
+    let half_w = 5.0 * scale;
+    let width = width * scale;
     let tip_x = if point_left { cx - half_w } else { cx + half_w };
     let arm_x = if point_left { cx + half_w } else { cx - half_w };
     let tip = (tip_x, cy);
@@ -445,10 +493,6 @@ pub unsafe fn draw_chevron_aa(
     let arm_bot = (arm_x, cy + half_h);
     let (r, g, b) = unpack(color);
     let half = width * 0.5;
-    let x0 = rect.left.max(clip.left).max(0);
-    let y0 = rect.top.max(clip.top).max(0);
-    let x1 = rect.right.min(clip.right);
-    let y1 = rect.bottom.min(clip.bottom);
     for y in y0..y1 {
         for x in x0..x1 {
             let fx = x as f32 + 0.5;
@@ -522,6 +566,31 @@ pub unsafe fn render_ball_into(px: *mut u32, size: i32, breath: f32, anim_scale:
     }
 }
 
+/// 创建一张与屏幕兼容的 32 位自上而下 DIB，返回 (位图句柄, 像素指针)。
+pub unsafe fn make_dib_pair(
+    screen: HDC,
+    w: i32,
+    h: i32,
+) -> Option<(HBITMAP, *mut core::ffi::c_void)> {
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // 自上而下
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    match CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(bmp) if !bits.is_null() => Some((bmp, bits)),
+        Ok(bmp) => {
+            let _ = DeleteObject(bmp);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// 用逐像素 alpha 更新分层窗口（悬浮球）。
 /// 把已渲染到复用内存 DC 的位图推送到分层窗口（不新建 DIB / 内存 DC）。
 pub unsafe fn push_layered_mem(hwnd: HWND, mem_dc: HDC, w: i32, h: i32) {
     let pt_src = POINT { x: 0, y: 0 };
@@ -547,6 +616,123 @@ pub unsafe fn push_layered_mem(hwnd: HWND, mem_dc: HDC, w: i32, h: i32) {
         Some(&blend),
         ULW_ALPHA,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证 MM_ANISOTROPIC 映射下：GDI 文字与 AlphaBlend 都按逻辑坐标放大到物理像素，
+    /// 同时 GetTextExtentPoint32W 仍返回逻辑单位（布局、光标、命中坐标都依赖这一点）。
+    #[test]
+    fn dpi_mapping_scales_text_and_blend() {
+        unsafe {
+            let screen = GetDC(None);
+            let (bmp, bits) = make_dib_pair(screen, 570, 825).unwrap();
+            let mem = CreateCompatibleDC(screen);
+            let old = SelectObject(mem, bmp);
+            SetMapMode(mem, MM_ANISOTROPIC);
+            let _ = SetWindowExtEx(mem, 380, 550, None);
+            let _ = SetViewportExtEx(mem, 570, 825, None);
+
+            // 逻辑度量校验：同一字体在 150% 映射 DC 与 100% DC 上测得的宽度应一致
+            let font = make_font(-20, true, false);
+            let sample: Vec<u16> = "测试Ag".encode_utf16().collect();
+            let mut sz_mapped = SIZE::default();
+            let oldf = SelectObject(mem, font);
+            GetTextExtentPoint32W(mem, &sample, &mut sz_mapped);
+            SelectObject(mem, oldf);
+            let (plain_bmp, _) = make_dib_pair(screen, 380, 550).unwrap();
+            let mem_plain = CreateCompatibleDC(screen);
+            let old_plain = SelectObject(mem_plain, plain_bmp);
+            let mut sz_plain = SIZE::default();
+            let oldf2 = SelectObject(mem_plain, font);
+            GetTextExtentPoint32W(mem_plain, &sample, &mut sz_plain);
+            SelectObject(mem_plain, oldf2);
+            assert!(
+                (sz_mapped.cx - sz_plain.cx).abs() <= 2,
+                "映射 DC 上的文本宽度应保持逻辑单位：mapped={} plain={}",
+                sz_mapped.cx,
+                sz_plain.cx
+            );
+            SelectObject(mem_plain, old_plain);
+            let _ = DeleteObject(plain_bmp);
+            let _ = DeleteDC(mem_plain);
+
+            let white = COLORREF(0x00FF_FFFF);
+            let brush = CreateSolidBrush(white);
+            let full = RECT { left: 0, top: 0, right: 380, bottom: 550 };
+            FillRect(mem, &full, brush);
+            let _ = DeleteObject(brush);
+
+            // 1) 文字：20px 逻辑字高在 150% 下应占约 30 物理像素高
+            let rc = RECT { left: 10, top: 10, right: 300, bottom: 40 };
+            draw_text(mem, "测试Ag", rc, COLORREF(0), DT_LEFT | DT_VCENTER | DT_SINGLELINE, font);
+            let px = std::slice::from_raw_parts(bits as *const u32, 570 * 825);
+            let mut min_y = i32::MAX;
+            let mut max_y = -1;
+            for y in 0..120 {
+                for x in 0..500 {
+                    if px[(y * 570 + x) as usize] & 0x00FF_FFFF != 0x00FF_FFFF {
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            assert!(max_y >= 0, "文字没有画到目标位图上");
+            let text_h = max_y - min_y + 1;
+            assert!(
+                text_h >= 26,
+                "150% 缩放下文字高度应约 30 物理像素，实际 {text_h}"
+            );
+
+            // 2) AlphaBlend（emoji 贴图）：逻辑 24×24 在 (100,100) 应占物理 36×36 @ (150,150)
+            let mut emoji = vec![0u8; 24 * 24 * 4];
+            for p in emoji.chunks_exact_mut(4) {
+                p[0] = 0;
+                p[1] = 0;
+                p[2] = 255;
+                p[3] = 255;
+            }
+            let dst = RECT { left: 100, top: 100, right: 124, bottom: 124 };
+            blit_bgra(mem, dst, &emoji, 24, 24);
+            let mut min_x = i32::MAX;
+            let mut min_y2 = i32::MAX;
+            let mut max_x = -1;
+            let mut max_y2 = -1;
+            for y in 140..200 {
+                for x in 140..200 {
+                    let v = px[(y * 570 + x) as usize];
+                    let r = (v >> 16) & 0xFF;
+                    let g = (v >> 8) & 0xFF;
+                    let b = v & 0xFF;
+                    if r > 200 && g < 80 && b < 80 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y2 = min_y2.min(y);
+                        max_y2 = max_y2.max(y);
+                    }
+                }
+            }
+            assert!(max_x >= 0, "AlphaBlend 没有画到目标位图上");
+            let w = max_x - min_x + 1;
+            let h = max_y2 - min_y2 + 1;
+            assert!(
+                (34..=38).contains(&w) && (34..=38).contains(&h),
+                "AlphaBlend 应按逻辑坐标放大到 36×36，实际 {w}×{h} @ ({min_x},{min_y2})"
+            );
+            assert!(
+                (148..=152).contains(&min_x) && (148..=152).contains(&min_y2),
+                "AlphaBlend 位置应按 1.5 倍映射到 (150,150)，实际 ({min_x},{min_y2})"
+            );
+
+            SelectObject(mem, old);
+            let _ = DeleteObject(font);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+        }
+    }
 }
 
 /// 生成托盘图标（32x32 紫色圆点 + 白色高光）。

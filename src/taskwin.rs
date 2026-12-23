@@ -11,6 +11,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::Ime::{
     CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING,
     ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
@@ -116,14 +117,46 @@ pub struct TaskWinState {
     /// 滚轮余量（单位：delta × 像素），用于累积触控板的细碎滚动量。
     pub wheel_accum: i32,
     pub caret_on: bool,
-    /// 复用的离屏位图内存 DC（DIB 由它长期持有）。
+    /// 当前窗口 DPI 与缩放比例（96 DPI 为 1.0）；布局始终使用 96 DPI 逻辑坐标。
+    pub dpi: u32,
+    pub scale: f32,
+    /// 复用的离屏位图内存 DC（物理像素尺寸 = 逻辑尺寸 × scale）。
     pub mem_dc: HDC,
     pub dib_bits: *mut core::ffi::c_void,
+    /// 主位图句柄（仅保活；DPI 变化时重建后需要删除旧句柄）。
+    pub _dib_bmp: HBITMAP,
     /// 静态层缓存：列表 / 标题等不变内容的成品像素，打字时整块复用。
     pub cache_bits: *mut core::ffi::c_void,
     /// 缓存位图句柄（仅保活，像素通过 cache_bits 访问）。
     pub _cache_bmp: HBITMAP,
     pub cache_valid: bool,
+}
+
+impl TaskWinState {
+    /// 物理绘制缓冲宽度（覆盖整个逻辑窗口，向上取整）。
+    fn phys_w(&self) -> i32 {
+        phys_px(WIN_W, self.scale)
+    }
+
+    fn phys_h(&self) -> i32 {
+        phys_px(WIN_H, self.scale)
+    }
+}
+
+/// 逻辑像素 → 物理像素（向上取整，保证缓冲完全覆盖逻辑区域）。
+fn phys_px(logical: i32, scale: f32) -> i32 {
+    (logical as f32 * scale).ceil() as i32
+}
+
+/// 鼠标消息里的物理坐标 → 布局使用的逻辑坐标。
+fn to_logical(p: POINT, scale: f32) -> POINT {
+    if scale <= 0.0 {
+        return p;
+    }
+    POINT {
+        x: (p.x as f32 / scale).floor() as i32,
+        y: (p.y as f32 / scale).floor() as i32,
+    }
 }
 
 /// 日期选择弹层状态。
@@ -135,6 +168,7 @@ struct CalState {
     font_hdr: HFONT,
     font_day: HFONT,
     font_week: HFONT,
+    scale: f32,
 }
 
 static mut TASKWIN: *mut TaskWinState = std::ptr::null_mut();
@@ -156,9 +190,15 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
         };
         RegisterClassExW(&wc);
 
+        // 初始按系统 DPI 估算物理窗口尺寸；创建后再用窗口实际 DPI 校准
+        let sys_dpi = GetDpiForSystem().max(96);
+        let scale0 = sys_dpi as f32 / 96.0;
+        let init_w = phys_px(WIN_W, scale0);
+        let init_h = phys_px(WIN_H, scale0);
+
         // 还原上次记住的窗口位置；位置失效（如外接屏已拔掉）时回退系统默认位置
         let saved_pos = crate::settings::taskwin_pos()
-            .and_then(|p| crate::settings::valid_pos(p, WIN_W, WIN_H));
+            .and_then(|p| crate::settings::valid_pos(p, init_w, init_h));
         let (win_x, win_y) = match saved_pos {
             Some((x, y)) => (x, y),
             None => (CW_USEDEFAULT, CW_USEDEFAULT),
@@ -169,7 +209,7 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             class,
             w!("待办事项"),
             WS_POPUP,
-            win_x, win_y, WIN_W, WIN_H,
+            win_x, win_y, init_w, init_h,
             None, None,
             GetModuleHandleW(None).unwrap(),
             None,
@@ -182,24 +222,14 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
         let font_btn = gdi::make_font(-18, true, false);
         let font_date = gdi::make_font(-13, false, false);
 
-        // 复用的离屏位图：尺寸固定，每帧只需清空重绘，不必反复创建 DIB
         let screen = GetDC(None);
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = WIN_W;
-        bmi.bmiHeader.biHeight = -WIN_H; // 自上而下
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
-        let mut dib_bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut dib_bits, None, 0).unwrap();
         let mem_dc = CreateCompatibleDC(screen);
-        SelectObject(mem_dc, dib);
-
-        // 静态层缓存位图（像素直接通过指针访问，句柄只用于保活）
-        let mut cache_bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let cache_bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut cache_bits, None, 0).unwrap();
         ReleaseDC(None, screen);
+
+        let dpi = {
+            let d = GetDpiForWindow(hwnd);
+            if d == 0 { sys_dpi } else { d }
+        };
 
         let st = Box::leak(Box::new(TaskWinState {
             hwnd,
@@ -227,13 +257,32 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             scroll_y: 0,
             wheel_accum: 0,
             caret_on: false,
+            dpi: 96,
+            scale: 1.0,
             mem_dc,
-            dib_bits,
-            cache_bits,
-            _cache_bmp: cache_bmp,
+            dib_bits: std::ptr::null_mut(),
+            _dib_bmp: HBITMAP::default(),
+            cache_bits: std::ptr::null_mut(),
+            _cache_bmp: HBITMAP::default(),
             cache_valid: false,
         }));
         TASKWIN = st;
+        rebuild_task_buffers(st, dpi);
+
+        // 窗口实际物理尺寸与创建时估算不一致时校准（跨 DPI 显示器启动）
+        let pw = st.phys_w();
+        let ph = st.phys_h();
+        if pw != init_w || ph != init_h {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                pw,
+                ph,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
 
         // 接入 TSF：输入法进入 UI-less 模式，组合串由输入框内嵌绘制
         crate::tsf::init(hwnd);
@@ -262,6 +311,20 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             GetModuleHandleW(None).unwrap(),
             None,
         ).unwrap();
+        let cal_dpi = {
+            let d = GetDpiForWindow(cal_hwnd);
+            if d == 0 { dpi } else { d }
+        };
+        let cal_scale = cal_dpi as f32 / 96.0;
+        let _ = SetWindowPos(
+            cal_hwnd,
+            None,
+            0,
+            0,
+            phys_px(CAL_W, cal_scale),
+            phys_px(CAL_H, cal_scale),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
 
         let now = Local::now();
         CAL = Box::leak(Box::new(CalState {
@@ -272,8 +335,49 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             font_hdr: gdi::make_font(-15, true, false),
             font_day: gdi::make_font(-14, false, false),
             font_week: gdi::make_font(-12, false, false),
+            scale: cal_scale,
         }));
     }
+}
+
+/// 给内存 DC 设置 DPI 映射：之后所有 GDI 调用继续使用 96 DPI 逻辑坐标，
+/// 由映射模式放大到物理像素，文字与矢量图形按物理分辨率清晰渲染。
+unsafe fn apply_dc_mapping(mem_dc: HDC, dpi: u32) {
+    let scale = dpi as f32 / 96.0;
+    let _ = SetMapMode(mem_dc, MM_ANISOTROPIC);
+    let _ = SetWindowExtEx(mem_dc, WIN_W, WIN_H, None);
+    let _ = SetViewportExtEx(mem_dc, phys_px(WIN_W, scale), phys_px(WIN_H, scale), None);
+    let _ = SetViewportOrgEx(mem_dc, 0, 0, None);
+}
+
+/// 按新 DPI 重建任务窗口的主位图与静态缓存位图，并更新 DC 映射。
+unsafe fn rebuild_task_buffers(s: &mut TaskWinState, dpi: u32) {
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let scale = dpi as f32 / 96.0;
+    let pw = phys_px(WIN_W, scale);
+    let ph = phys_px(WIN_H, scale);
+    let screen = GetDC(None);
+    let dib = gdi::make_dib_pair(screen, pw, ph);
+    let cache = gdi::make_dib_pair(screen, pw, ph);
+    ReleaseDC(None, screen);
+    let (Some((dib_bmp, dib_bits)), Some((cache_bmp, cache_bits))) = (dib, cache) else {
+        return;
+    };
+    s.dpi = dpi;
+    s.scale = scale;
+    SelectObject(s.mem_dc, dib_bmp);
+    if !s._dib_bmp.is_invalid() {
+        let _ = DeleteObject(s._dib_bmp);
+    }
+    if !s._cache_bmp.is_invalid() {
+        let _ = DeleteObject(s._cache_bmp);
+    }
+    s._dib_bmp = dib_bmp;
+    s.dib_bits = dib_bits;
+    s._cache_bmp = cache_bmp;
+    s.cache_bits = cache_bits;
+    s.cache_valid = false;
+    apply_dc_mapping(s.mem_dc, dpi);
 }
 
 pub fn show_current() {
@@ -460,10 +564,11 @@ fn delete_selection(s: &mut TaskWinState) -> bool {
     false
 }
 
-/// 把输入框内的鼠标 x 坐标换算成最接近的字符位置。
+/// 把输入框内的鼠标 x 坐标（逻辑像素）换算成最接近的字符位置。
 unsafe fn caret_from_x(s: &TaskWinState, x: i32) -> usize {
     let left = 20 + 12;
-    let hdc = GetDC(s.hwnd);
+    // 使用带 DPI 映射的离屏 DC 度量：返回逻辑单位，和布局坐标一致
+    let hdc = s.mem_dc;
     let old = SelectObject(hdc, s.font_item);
     let total = buf_char_count(&s.input_buffer);
     let mut prev_w = 0;
@@ -484,7 +589,6 @@ unsafe fn caret_from_x(s: &TaskWinState, x: i32) -> usize {
         prev_w = w;
     }
     SelectObject(hdc, old);
-    ReleaseDC(s.hwnd, hdc);
     result
 }
 
@@ -617,12 +721,17 @@ unsafe fn position_ime_window(hwnd: HWND, s: &TaskWinState) {
         return;
     }
     let prefix: String = s.input_buffer.chars().take(s.input_caret).collect();
-    let x = 20 + 12 + text_w(s.mem_dc, s.font_item, &prefix)
-        + text_w(s.mem_dc, s.font_item, &s.comp_str);
-    let y = TITLE_H + HEADER_H + INPUT_H - 12;
+    let x = (20 + 12) as f32 * s.scale
+        + (text_w(s.mem_dc, s.font_item, &prefix) + text_w(s.mem_dc, s.font_item, &s.comp_str))
+            as f32
+            * s.scale;
+    let y = (TITLE_H + HEADER_H + INPUT_H - 12) as f32 * s.scale;
     let cf = COMPOSITIONFORM {
         dwStyle: CFS_POINT,
-        ptCurrentPos: POINT { x, y },
+        ptCurrentPos: POINT {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        },
         rcArea: RECT::default(),
     };
     let _ = ImmSetCompositionWindow(himc, &cf);
@@ -642,9 +751,19 @@ pub fn tsf_caret_rect() -> RECT {
         let x = 20 + 12 + text_w(s.mem_dc, s.font_item, &prefix)
             + text_w(s.mem_dc, s.font_item, &s.comp_str);
         let (_, h) = text_extent(s.mem_dc, s.font_item, "");
-        let mut p = POINT { x, y: TITLE_H + HEADER_H + (INPUT_H - h) / 2 };
+        // 逻辑坐标 → 物理客户区坐标，再换算到屏幕
+        let mut p = POINT {
+            x: (x as f32 * s.scale).round() as i32,
+            y: ((TITLE_H + HEADER_H + (INPUT_H - h) / 2) as f32 * s.scale).round() as i32,
+        };
         let _ = ClientToScreen(s.hwnd, &mut p);
-        RECT { left: p.x, top: p.y, right: p.x + 2, bottom: p.y + h }
+        let h_phys = (h as f32 * s.scale).round().max(1.0) as i32;
+        RECT {
+            left: p.x,
+            top: p.y,
+            right: p.x + (2.0 * s.scale).round().max(1.0) as i32,
+            bottom: p.y + h_phys,
+        }
     }
 }
 
@@ -655,8 +774,14 @@ pub fn tsf_input_rect() -> RECT {
             return RECT::default();
         }
         let s = st();
-        let mut tl = POINT { x: 20, y: TITLE_H + HEADER_H + 5 };
-        let mut br = POINT { x: WIN_W - 20, y: TITLE_H + HEADER_H + INPUT_H - 5 };
+        let mut tl = POINT {
+            x: (20.0 * s.scale).round() as i32,
+            y: ((TITLE_H + HEADER_H + 5) as f32 * s.scale).round() as i32,
+        };
+        let mut br = POINT {
+            x: ((WIN_W - 20) as f32 * s.scale).round() as i32,
+            y: ((TITLE_H + HEADER_H + INPUT_H - 5) as f32 * s.scale).round() as i32,
+        };
         let _ = ClientToScreen(s.hwnd, &mut tl);
         let _ = ClientToScreen(s.hwnd, &mut br);
         RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
@@ -903,8 +1028,19 @@ unsafe fn show_calendar(main: HWND) {
     cal.hover = CAL_HIT_NONE;
 
     let chip = chip_rect(s);
-    let mut below = POINT { x: chip.left, y: chip.bottom + 6 };
-    let mut above = POINT { x: chip.left, y: chip.top - 6 };
+    let scale = s.scale;
+    cal.scale = scale;
+    let cw = phys_px(CAL_W, scale);
+    let ch = phys_px(CAL_H, scale);
+    // 逻辑客户区坐标 → 物理像素，再换算到屏幕
+    let mut below = POINT {
+        x: (chip.left as f32 * scale).round() as i32,
+        y: (chip.bottom as f32 * scale).round() as i32 + 6,
+    };
+    let mut above = POINT {
+        x: (chip.left as f32 * scale).round() as i32,
+        y: (chip.top as f32 * scale).round() as i32 - 6,
+    };
     let _ = ClientToScreen(main, &mut below);
     let _ = ClientToScreen(main, &mut above);
 
@@ -914,14 +1050,14 @@ unsafe fn show_calendar(main: HWND) {
     GetMonitorInfoW(mon, &mut mi);
     let work = mi.rcWork;
 
-    let x = below.x.clamp(work.left, (work.right - CAL_W).max(work.left));
-    let y = if below.y + CAL_H <= work.bottom {
+    let x = below.x.clamp(work.left, (work.right - cw).max(work.left));
+    let y = if below.y + ch <= work.bottom {
         below.y
     } else {
-        (above.y - CAL_H).max(work.top)
+        (above.y - ch).max(work.top)
     };
 
-    SetWindowPos(cal.hwnd, HWND_TOPMOST, x, y, CAL_W, CAL_H, SWP_NOACTIVATE);
+    SetWindowPos(cal.hwnd, HWND_TOPMOST, x, y, cw, ch, SWP_NOACTIVATE);
     ShowWindow(cal.hwnd, SW_SHOW);
     SetForegroundWindow(cal.hwnd);
     SetFocus(cal.hwnd);
@@ -1007,6 +1143,30 @@ unsafe extern "system" fn task_wndproc(
             if wparam.0 != 0 {
                 InvalidateRect(hwnd, None, false);
             }
+            LRESULT(0)
+        }
+        // 窗口被拖到不同缩放比例的显示器：按新 DPI 重建位图并跟随系统建议矩形
+        WM_DPICHANGED => {
+            let s = st();
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let suggested = lparam.0 as *const RECT;
+            hide_calendar();
+            rebuild_task_buffers(s, new_dpi);
+            let pw = s.phys_w();
+            let ph = s.phys_h();
+            let (x, y) = if suggested.is_null() {
+                (0, 0)
+            } else {
+                let rc = *suggested;
+                (rc.left, rc.top)
+            };
+            let flags = if suggested.is_null() {
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+            } else {
+                SWP_NOZORDER | SWP_NOACTIVATE
+            };
+            let _ = SetWindowPos(hwnd, None, x, y, pw, ph, flags);
+            InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_SETFOCUS => {
@@ -1144,8 +1304,8 @@ unsafe extern "system" fn task_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let p = point_from_lparam(lparam);
             let s = st();
+            let p = to_logical(point_from_lparam(lparam), s.scale);
             if p.y < TITLE_H {
                 if p.x <= 45 {
                     hide_current();
@@ -1251,7 +1411,7 @@ unsafe extern "system" fn task_wndproc(
         WM_MOUSEMOVE => {
             let s = st();
             if s.sb_dragging {
-                let p = point_from_lparam(lparam);
+                let p = to_logical(point_from_lparam(lparam), s.scale);
                 if let Some(m) = sb_metrics(s) {
                     let target = p.y - s.sb_grab - m.track.top;
                     let new_y = if m.travel > 0 {
@@ -1268,7 +1428,7 @@ unsafe extern "system" fn task_wndproc(
                 }
             }
             if s.text_dragging {
-                let p = point_from_lparam(lparam);
+                let p = to_logical(point_from_lparam(lparam), s.scale);
                 let caret = caret_from_x(s, p.x);
                 if caret != s.input_caret {
                     s.input_caret = caret;
@@ -1290,6 +1450,7 @@ unsafe extern "system" fn task_wndproc(
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
                 let _ = ScreenToClient(hwnd, &mut p);
+                let p = to_logical(p, s.scale);
                 let icon = if p.y < TITLE_H {
                     if p.x <= 45 { IDC_HAND } else { IDC_ARROW }
                 } else if p.y < TITLE_H + HEADER_H {
@@ -1552,11 +1713,14 @@ unsafe extern "system" fn task_wndproc(
 
 /// 打字时只需重绘输入框那一条区域，任务列表保持原样，避免整窗闪烁。
 unsafe fn invalidate_input(hwnd: HWND) {
+    // InvalidateRect 使用物理客户区坐标
+    let scale = if TASKWIN.is_null() { 1.0 } else { (*TASKWIN).scale };
+    let top = TITLE_H + HEADER_H;
     let rc = RECT {
         left: 0,
-        top: TITLE_H + HEADER_H,
-        right: WIN_W,
-        bottom: TITLE_H + HEADER_H + INPUT_H,
+        top: (top as f32 * scale).floor() as i32,
+        right: phys_px(WIN_W, scale),
+        bottom: phys_px(top + INPUT_H, scale),
     };
     InvalidateRect(hwnd, Some(&rc), false);
 }
@@ -1566,17 +1730,30 @@ unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let _ = BeginPaint(hwnd, &mut ps);
 
-    // 画入 32 位 DIB，再用 UpdateLayeredWindow 逐像素上屏，
-    // 圆角由 alpha 渐变实现抗锯齿（窗口区域裁剪是二值的，做不到平滑边缘）
-    // DIB 与 DC 在 create() 时创建并复用，这里只清空重绘，避免每帧分配
+    if s.dib_bits.is_null() || s.cache_bits.is_null() {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
+    // 画入 32 位 DIB（物理像素尺寸 = 逻辑尺寸 × scale），再用 UpdateLayeredWindow 逐像素上屏，
+    // 圆角由 alpha 渐变实现抗锯齿；DIB 与 DC 在 create() 时创建并复用，这里只清空重绘。
+    // 内存 DC 设置了 DPI 映射，所有 GDI 绘制继续使用逻辑坐标，由系统放大到物理像素。
     let bits = s.dib_bits;
     let mem = s.mem_dc;
-    let frame_bytes = (WIN_W * WIN_H * 4) as usize;
+    let scale = s.scale;
+    let stride = s.phys_w();
+    let pw = s.phys_w();
+    let ph = s.phys_h();
+    let frame_bytes = (pw * ph * 4) as usize;
 
     // 打字 / 光标闪烁只脏输入框那一行：直接复用静态层缓存，只重画输入行。
-    // 之前每次按键都整窗重绘（逐像素卡片 + 圆角 alpha），输入法快速连打时
-    // 消息排队，这正是拼音字母显示滞后的根因之一。
-    let dirty = ps.rcPaint;
+    let raw = ps.rcPaint;
+    let dirty = RECT {
+        left: (raw.left as f32 / scale).floor() as i32,
+        top: (raw.top as f32 / scale).floor() as i32,
+        right: (raw.right as f32 / scale).ceil() as i32,
+        bottom: (raw.bottom as f32 / scale).ceil() as i32,
+    };
     let row_top = TITLE_H + HEADER_H;
     let only_input = s.cache_valid
         && s.input_visible
@@ -1588,8 +1765,8 @@ unsafe fn paint(hwnd: HWND) {
         std::ptr::copy_nonoverlapping(s.cache_bits as *const u8, bits as *mut u8, frame_bytes);
         draw_input_row(hwnd, mem, bits as *mut u32, s);
         // GDI 文字会把 alpha 写成 0，分层窗口下必须补回不透明
-        force_opaque(bits as *mut u32, row_top, row_top + INPUT_H);
-        push_layered(hwnd, mem);
+        force_opaque(bits as *mut u32, row_top, row_top + INPUT_H, scale, stride, ph);
+        push_layered(hwnd, mem, pw, ph);
         EndPaint(hwnd, &ps);
         return;
     }
@@ -1639,46 +1816,48 @@ unsafe fn paint(hwnd: HWND) {
 
     // 滚动条：内容超出可视区时显示
     if let Some(m) = sb_metrics_for(s, tasks.len()) {
-        gdi::round_rect_aa(bits as *mut u32, WIN_W, clip, m.track, 3.0,
-            rgb(236, 237, 241), rgb(236, 237, 241), 0.0);
+        gdi::round_rect_aa(bits as *mut u32, stride, clip, m.track, 3.0,
+            rgb(236, 237, 241), rgb(236, 237, 241), 0.0, scale);
         let th = m.thumb(s.scroll_y);
-        gdi::round_rect_aa(bits as *mut u32, WIN_W, clip, th, 3.0,
-            rgb(172, 165, 210), rgb(172, 165, 210), 0.0);
+        gdi::round_rect_aa(bits as *mut u32, stride, clip, th, 3.0,
+            rgb(172, 165, 210), rgb(172, 165, 210), 0.0, scale);
     }
     RestoreDC(mem, saved);
 
     // 窗口外轮廓：1px 灰色细线，避免纯白背景下看不清窗口边界
-    gdi::stroke_round_rect_aa(bits as *mut u32, WIN_W, full, full, CORNER_R as f32, 1.6,
-        rgb(194, 199, 205));
+    gdi::stroke_round_rect_aa(bits as *mut u32, stride, full, full, CORNER_R as f32, 1.6,
+        rgb(194, 199, 205), scale);
 
-    gdi::round_corner_alpha(bits as *mut u32, WIN_W, WIN_H, CORNER_R);
+    gdi::round_corner_alpha(bits as *mut u32, pw, ph, (CORNER_R as f32 * scale).round() as i32);
 
     // 缓存整帧成品；快速路径会在这块缓存上重绘输入行
     std::ptr::copy_nonoverlapping(bits as *const u8, s.cache_bits as *mut u8, frame_bytes);
     s.cache_valid = true;
 
-    push_layered(hwnd, mem);
+    push_layered(hwnd, mem, pw, ph);
 
     EndPaint(hwnd, &ps);
 }
 
-/// 把整帧 alpha 强制为不透明（只处理指定行区间）。
+/// 把整帧 alpha 强制为不透明（只处理指定逻辑行区间，内部换算为物理像素）。
 /// GDI 绘制文字时会把像素 alpha 写成 0，分层窗口下会变成透明，必须补回。
-unsafe fn force_opaque(px: *mut u32, y0: i32, y1: i32) {
-    for y in y0.max(0)..y1.min(WIN_H) {
-        for x in 0..WIN_W {
-            *px.add((y * WIN_W + x) as usize) |= 0xFF00_0000;
+unsafe fn force_opaque(px: *mut u32, y0: i32, y1: i32, scale: f32, stride: i32, phys_h: i32) {
+    let py0 = ((y0 as f32) * scale).floor().max(0.0) as i32;
+    let py1 = ((y1 as f32) * scale).ceil() as i32;
+    for y in py0..py1.min(phys_h) {
+        for x in 0..stride {
+            *px.add((y * stride + x) as usize) |= 0xFF00_0000;
         }
     }
 }
 
-/// 用 UpdateLayeredWindow 把离屏位图推送到分层窗口。
-unsafe fn push_layered(hwnd: HWND, mem: HDC) {
+/// 用 UpdateLayeredWindow 把离屏位图推送到分层窗口（w / h 为物理像素尺寸）。
+unsafe fn push_layered(hwnd: HWND, mem: HDC, w: i32, h: i32) {
     let mut rc = RECT::default();
     let _ = GetWindowRect(hwnd, &mut rc);
     let pt_dst = POINT { x: rc.left, y: rc.top };
     let pt_src = POINT { x: 0, y: 0 };
-    let sz = SIZE { cx: WIN_W, cy: WIN_H };
+    let sz = SIZE { cx: w, cy: h };
     let blend = BLENDFUNCTION {
         BlendOp: 0,
         BlendFlags: 0,
@@ -1701,10 +1880,12 @@ unsafe fn push_layered(hwnd: HWND, mem: HDC) {
 /// 绘制输入行：输入框、日期胶囊、重要性按钮、文本（含输入法组合串）与插入光标。
 unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &TaskWinState) {
     let full = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
+    let stride = s.phys_w();
+    let scale = s.scale;
     let in_y = TITLE_H + HEADER_H;
     let in_rc = RECT { left: 20, top: in_y + 5, right: WIN_W - 20, bottom: in_y + INPUT_H - 5 };
-    gdi::round_rect_aa(px, WIN_W, full, in_rc, 10.0,
-        rgb(C_CARD.0, C_CARD.1, C_CARD.2), rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), 1.0);
+    gdi::round_rect_aa(px, stride, full, in_rc, 10.0,
+        rgb(C_CARD.0, C_CARD.1, C_CARD.2), rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), 1.0, scale);
 
     let chip = chip_rect(s);
     let prio = prio_chip_rect(s);
@@ -1768,8 +1949,8 @@ unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &TaskWinState) {
     } else {
         (rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2), rgb(150, 150, 150))
     };
-    gdi::round_rect_aa(px, WIN_W, full, chip, 9.0,
-        rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2), chip_border, 1.0);
+    gdi::round_rect_aa(px, stride, full, chip, 9.0,
+        rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2), chip_border, 1.0, scale);
     let label = match &s.input_date {
         Some(d) => short_date(d),
         None => "选择日期".to_string(),
@@ -1783,11 +1964,11 @@ unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &TaskWinState) {
         2 => (C_PRIO_2, C_PRIO_2),
         _ => (C_BORDER, (150, 150, 150)),
     };
-    gdi::round_rect_aa(px, WIN_W, full, prio, 9.0,
+    gdi::round_rect_aa(px, stride, full, prio, 9.0,
         rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2),
-        rgb(prio_border.0, prio_border.1, prio_border.2), 1.0);
+        rgb(prio_border.0, prio_border.1, prio_border.2), 1.0, scale);
     let bang = RECT { left: prio.left, top: prio.top + 3, right: prio.right, bottom: prio.bottom - 3 };
-    gdi::draw_bang_aa(px, WIN_W, full, bang, rgb(prio_text.0, prio_text.1, prio_text.2));
+    gdi::draw_bang_aa(px, stride, full, bang, rgb(prio_text.0, prio_text.1, prio_text.2), scale);
 
     // 自绘插入光标（组字时停在组合串末尾）
     if s.caret_on && caret_active(hwnd, s) {
@@ -1819,21 +2000,23 @@ unsafe fn draw_card(
     y: i32,
 ) {
     let bg = if task.completed { C_CARD_DONE } else { C_CARD };
+    let stride = s.phys_w();
+    let scale = s.scale;
     // 正在编辑的任务用紫色描边标记
     let editing = s.editing_id.as_deref() == Some(task.id.as_str());
     let border = if editing { C_PURPLE } else { C_BORDER };
     let card = RECT { left: MARGIN_X, top: y, right: WIN_W - MARGIN_X, bottom: y + CARD_H };
-    gdi::round_rect_aa(px, WIN_W, clip, card, 12.0,
+    gdi::round_rect_aa(px, stride, clip, card, 12.0,
         rgb(bg.0, bg.1, bg.2), rgb(border.0, border.1, border.2),
-        if editing { 1.5 } else { 1.0 });
+        if editing { 1.5 } else { 1.0 }, scale);
 
     let cx = MARGIN_X + 15 + 11;
     let cy = y + CARD_H / 2;
     let chk = RECT { left: cx - 9, top: cy - 9, right: cx + 9, bottom: cy + 9 };
     if task.completed {
-        gdi::fill_ellipse_aa(px, WIN_W, clip, chk, rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2));
+        gdi::fill_ellipse_aa(px, stride, clip, chk, rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2), scale);
     } else {
-        gdi::stroke_ellipse_aa(px, WIN_W, clip, chk, 2.0, rgb(C_CHK_BORDER.0, C_CHK_BORDER.1, C_CHK_BORDER.2));
+        gdi::stroke_ellipse_aa(px, stride, clip, chk, 2.0, rgb(C_CHK_BORDER.0, C_CHK_BORDER.1, C_CHK_BORDER.2), scale);
     }
 
     let text_color = if task.completed { C_MUTED } else { C_TEXT };
@@ -1882,8 +2065,8 @@ unsafe fn draw_card(
         } else {
             (C_PRIO_2_BG, C_PRIO_2)
         };
-        gdi::fill_ellipse_aa(px, WIN_W, clip, rc, rgb(bg.0, bg.1, bg.2));
-        gdi::draw_bang_aa(px, WIN_W, clip, rc, rgb(fg.0, fg.1, fg.2));
+        gdi::fill_ellipse_aa(px, stride, clip, rc, rgb(bg.0, bg.1, bg.2), scale);
+        gdi::draw_bang_aa(px, stride, clip, rc, rgb(fg.0, fg.1, fg.2), scale);
     }
 
     // 设定了日期的任务，在标题右侧显示 26-11-08
@@ -1937,8 +2120,29 @@ unsafe extern "system" fn cal_wndproc(
             cal_paint(hwnd);
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            if dpi != 0 {
+                cal.scale = dpi as f32 / 96.0;
+            }
+            let suggested = lparam.0 as *const RECT;
+            if !suggested.is_null() {
+                let rc = *suggested;
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
-            let p = point_from_lparam(lparam);
+            let p = to_logical(point_from_lparam(lparam), cal.scale);
             let hit = cal_hit(cal, p);
             if hit != cal.hover {
                 cal.hover = hit;
@@ -1951,6 +2155,7 @@ unsafe extern "system" fn cal_wndproc(
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
                 let _ = ScreenToClient(hwnd, &mut p);
+                let p = to_logical(p, cal.scale);
                 let icon = if cal_hit(cal, p) != CAL_HIT_NONE { IDC_HAND } else { IDC_ARROW };
                 SetCursor(LoadCursorW(None, icon).unwrap_or_default());
                 return LRESULT(1);
@@ -1958,7 +2163,7 @@ unsafe extern "system" fn cal_wndproc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
-            let p = point_from_lparam(lparam);
+            let p = to_logical(point_from_lparam(lparam), cal.scale);
             let hit = cal_hit(cal, p);
             match hit {
                 CAL_HIT_PREV => {
@@ -2010,26 +2215,29 @@ unsafe fn cal_paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let _ = BeginPaint(hwnd, &mut ps);
 
+    let scale = cal.scale;
+    let cw = phys_px(CAL_W, scale);
+    let ch = phys_px(CAL_H, scale);
     let screen = GetDC(None);
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = CAL_W;
-    bmi.bmiHeader.biHeight = -CAL_H; // 自上而下
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
-
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    let bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+    let Some((bmp, bits)) = gdi::make_dib_pair(screen, cw, ch) else {
+        ReleaseDC(None, screen);
+        EndPaint(hwnd, &ps);
+        return;
+    };
     let mem = CreateCompatibleDC(screen);
     let old_bmp = SelectObject(mem, bmp);
+    // 逻辑坐标 → 物理像素映射
+    let _ = SetMapMode(mem, MM_ANISOTROPIC);
+    let _ = SetWindowExtEx(mem, CAL_W, CAL_H, None);
+    let _ = SetViewportExtEx(mem, cw, ch, None);
+    let _ = SetViewportOrgEx(mem, 0, 0, None);
 
     let full = RECT { left: 0, top: 0, right: CAL_W, bottom: CAL_H };
     let bg = CreateSolidBrush(rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2));
     FillRect(mem, &full, bg);
     DeleteObject(bg);
-    gdi::round_rect_aa(bits as *mut u32, CAL_W, full, full, 12.0,
-        rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2), rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2), 1.0);
+    gdi::round_rect_aa(bits as *mut u32, cw, full, full, 12.0,
+        rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2), rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2), 1.0, scale);
 
     let purple = rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2);
     let muted = rgb(C_MUTED.0, C_MUTED.1, C_MUTED.2);
@@ -2038,10 +2246,10 @@ unsafe fn cal_paint(hwnd: HWND) {
     // 月份导航（矢量抗锯齿箭头，避免字形锯齿）
     let prev = cal_prev_rect();
     let next = cal_next_rect();
-    gdi::draw_chevron_aa(bits as *mut u32, CAL_W, full, prev,
-        true, 2.4, if cal.hover == CAL_HIT_PREV { purple } else { muted });
-    gdi::draw_chevron_aa(bits as *mut u32, CAL_W, full, next,
-        false, 2.4, if cal.hover == CAL_HIT_NEXT { purple } else { muted });
+    gdi::draw_chevron_aa(bits as *mut u32, cw, full, prev,
+        true, 2.4, if cal.hover == CAL_HIT_PREV { purple } else { muted }, scale);
+    gdi::draw_chevron_aa(bits as *mut u32, cw, full, next,
+        false, 2.4, if cal.hover == CAL_HIT_NEXT { purple } else { muted }, scale);
     let title = format!("{}年{}月", cal.view_year, cal.view_month);
     let trc = RECT {
         left: CAL_PAD + 30,
@@ -2078,8 +2286,8 @@ unsafe fn cal_paint(hwnd: HWND) {
         let rc = cal_day_rect(idx);
         let inner = RECT { left: rc.left + 3, top: rc.top + 3, right: rc.right - 3, bottom: rc.bottom - 3 };
         if cal.hover == idx {
-            gdi::round_rect_aa(bits as *mut u32, CAL_W, full, inner, 8.0,
-                rgb(C_HOVER.0, C_HOVER.1, C_HOVER.2), rgb(C_HOVER.0, C_HOVER.1, C_HOVER.2), 0.0);
+            gdi::round_rect_aa(bits as *mut u32, cw, full, inner, 8.0,
+                rgb(C_HOVER.0, C_HOVER.1, C_HOVER.2), rgb(C_HOVER.0, C_HOVER.1, C_HOVER.2), 0.0, scale);
         }
         let is_sel = sel.map_or(false, |d| {
             d.year() == cal.view_year && d.month() == cal.view_month && d.day() == day
@@ -2088,7 +2296,7 @@ unsafe fn cal_paint(hwnd: HWND) {
             && today_d.month() == cal.view_month
             && today_d.day() == day;
         if is_sel {
-            gdi::fill_ellipse_aa(bits as *mut u32, CAL_W, full, inner, purple);
+            gdi::fill_ellipse_aa(bits as *mut u32, cw, full, inner, purple, scale);
             gdi::draw_text(mem, &day.to_string(), rc, rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2),
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE, cal.font_day);
         } else {
@@ -2108,21 +2316,21 @@ unsafe fn cal_paint(hwnd: HWND) {
     for (i, label) in ["今天", "不设日期"].iter().enumerate() {
         let rc = cal_footer_rect(i as i32);
         let hovered = cal.hover == CAL_HIT_TODAY + i as i32;
-        gdi::round_rect_aa(bits as *mut u32, CAL_W, full, rc, 8.0,
+        gdi::round_rect_aa(bits as *mut u32, cw, full, rc, 8.0,
             rgb(C_CARD.0, C_CARD.1, C_CARD.2),
             if hovered { purple } else { rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2) },
-            1.0);
+            1.0, scale);
         gdi::draw_text(mem, label, rc, if hovered { purple } else { muted },
             DT_CENTER | DT_VCENTER | DT_SINGLELINE, cal.font_week);
     }
 
-    gdi::round_corner_alpha(bits as *mut u32, CAL_W, CAL_H, 12);
+    gdi::round_corner_alpha(bits as *mut u32, cw, ch, (12.0 * scale).round() as i32);
 
     let mut rc = RECT::default();
     let _ = GetWindowRect(hwnd, &mut rc);
     let pt_dst = POINT { x: rc.left, y: rc.top };
     let pt_src = POINT { x: 0, y: 0 };
-    let sz = SIZE { cx: CAL_W, cy: CAL_H };
+    let sz = SIZE { cx: cw, cy: ch };
     let blend = BLENDFUNCTION {
         BlendOp: 0,
         BlendFlags: 0,
