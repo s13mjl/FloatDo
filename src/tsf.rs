@@ -50,7 +50,7 @@ impl ITextStoreACP_Impl for Store_Impl {
         unsafe {
             if !riid.is_null() && *riid == ITextStoreACPSink::IID {
                 if let Some(unk) = punk {
-                    self.inner.lock().unwrap().sink = Some(unk.cast()?);
+                    self.inner.lock().unwrap_or_else(|e| e.into_inner()).sink = Some(unk.cast()?);
                 }
             }
         }
@@ -58,12 +58,12 @@ impl ITextStoreACP_Impl for Store_Impl {
     }
 
     fn UnadviseSink(&self, _punk: Option<&windows::core::IUnknown>) -> Result<()> {
-        self.inner.lock().unwrap().sink = None;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).sink = None;
         Ok(())
     }
 
     fn RequestLock(&self, dwlockflags: u32) -> Result<windows::core::HRESULT> {
-        let sink = self.inner.lock().unwrap().sink.clone();
+        let sink = self.inner.lock().unwrap_or_else(|e| e.into_inner()).sink.clone();
         if let Some(sink) = sink {
             unsafe {
                 sink.OnLockGranted(TEXT_STORE_LOCK_FLAGS(dwlockflags))?;
@@ -102,7 +102,7 @@ impl ITextStoreACP_Impl for Store_Impl {
         pselection: *mut TS_SELECTION_ACP,
         pcfetched: *mut u32,
     ) -> Result<()> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             if !pselection.is_null() {
                 *pselection = TS_SELECTION_ACP {
@@ -121,7 +121,7 @@ impl ITextStoreACP_Impl for Store_Impl {
     fn SetSelection(&self, ulcount: u32, pselection: *const TS_SELECTION_ACP) -> Result<()> {
         if ulcount > 0 && !pselection.is_null() {
             let sel = unsafe { *pselection };
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.sel_start = sel.acpStart;
             inner.sel_end = sel.acpEnd;
         }
@@ -140,7 +140,7 @@ impl ITextStoreACP_Impl for Store_Impl {
         pcruninforet: *mut u32,
         pacpnext: *mut i32,
     ) -> Result<()> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let len = inner.text.len() as i32;
         let s = acpstart.clamp(0, len);
         let e = if acpend < 0 { len } else { acpend.clamp(s, len) };
@@ -180,7 +180,7 @@ impl ITextStoreACP_Impl for Store_Impl {
         pchtext: &PCWSTR,
         cch: u32,
     ) -> Result<TS_TEXTCHANGE> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let len = inner.text.len() as i32;
         let s = acpstart.clamp(0, len) as usize;
         let e = acpend.clamp(acpstart, len) as usize;
@@ -237,8 +237,8 @@ impl ITextStoreACP_Impl for Store_Impl {
         pchange: *mut TS_TEXTCHANGE,
     ) -> Result<()> {
         let text: Vec<u16> = unsafe { std::slice::from_raw_parts(pchtext.0, cch as usize) }.to_vec();
-        let (start, end, composing, inserted) = {
-            let mut inner = self.inner.lock().unwrap();
+        let (start, end, _composing, inserted) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let len = inner.text.len() as i32;
             let s = inner.sel_start.clamp(0, len) as usize;
             let e = inner.sel_end.clamp(inner.sel_start, len) as usize;
@@ -350,7 +350,7 @@ impl ITextStoreACP_Impl for Store_Impl {
     }
 
     fn GetEndACP(&self) -> Result<i32> {
-        Ok(self.inner.lock().unwrap().text.len() as i32)
+        Ok(self.inner.lock().unwrap_or_else(|e| e.into_inner()).text.len() as i32)
     }
 
     fn GetActiveView(&self) -> Result<u32> {
@@ -430,7 +430,7 @@ impl ITfContextOwnerCompositionSink_Impl for Store_Impl {
         _pcomposition: Option<&windows::Win32::UI::TextServices::ITfCompositionView>,
     ) -> Result<BOOL> {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.composing = true;
             inner.text.clear();
             inner.sel_start = 0;
@@ -449,7 +449,7 @@ impl ITfContextOwnerCompositionSink_Impl for Store_Impl {
         _prangenew: Option<&windows::Win32::UI::TextServices::ITfRange>,
     ) -> Result<()> {
         let text = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             to_string(&inner.text)
         };
         crate::taskwin::tsf_update_composition(text.clone());
@@ -462,7 +462,7 @@ impl ITfContextOwnerCompositionSink_Impl for Store_Impl {
         _pcomposition: Option<&windows::Win32::UI::TextServices::ITfCompositionView>,
     ) -> Result<()> {
         let (final_text, pinyin) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.composing = false;
             let t = to_string(&inner.text);
             let p = to_string(&inner.comp_text);
@@ -553,7 +553,7 @@ pub unsafe fn init(hwnd: HWND) -> bool {
     })();
     match result {
         Ok(h) => {
-            *HANDLES.lock().unwrap() = Some(h);
+            *HANDLES.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
             ACTIVE.store(true, Ordering::Relaxed);
             crate::taskwin::ime_log("TSF init ok");
             true
@@ -567,7 +567,7 @@ pub unsafe fn init(hwnd: HWND) -> bool {
 
 /// 窗口获得 / 失去焦点时同步 TSF 焦点。
 pub fn set_focus(active: bool) {
-    if let Some(h) = HANDLES.lock().unwrap().as_ref() {
+    if let Some(h) = HANDLES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         unsafe {
             let _ = if active {
                 h.thread_mgr.SetFocus(Some(&h.doc))

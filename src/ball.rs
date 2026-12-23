@@ -2,6 +2,7 @@
 
 use crate::gdi;
 use crate::taskwin;
+use std::cell::Cell;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -13,32 +14,52 @@ use windows::core::w;
 pub const BALL_SIZE: i32 = 100;
 const TIMER_BREATH: usize = 1;
 
+// 悬浮球状态只在创建窗口的 UI 线程访问，用线程局部 Cell 保存指针（避免静态可变全局引用的未定义行为）。
+thread_local! {
+    static BALL: Cell<*mut BallState> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+fn ball_ptr() -> *mut BallState {
+    BALL.with(|c| c.get())
+}
+
+fn set_ball_ptr(ptr: *mut BallState) {
+    BALL.with(|c| c.set(ptr));
+}
+
 /// 显示悬浮球（从托盘菜单调用）。
 pub unsafe fn show_ball() {
-    if !BALL.is_null() {
-        let st = &*BALL;
-        ShowWindow(st.hwnd, SW_SHOW);
-        SetWindowPos(st.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    let ptr = ball_ptr();
+    if !ptr.is_null() {
+        let st = &*ptr;
+        let _ = ShowWindow(st.hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            st.hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         SetTimer(st.hwnd, TIMER_BREATH, 50, None);
     }
 }
 
 /// 隐藏悬浮球并停掉呼吸定时器（从托盘菜单调用）。
 pub unsafe fn hide_ball() {
-    if !BALL.is_null() {
-        let st = &*BALL;
+    let ptr = ball_ptr();
+    if !ptr.is_null() {
+        let st = &*ptr;
         let _ = KillTimer(st.hwnd, TIMER_BREATH);
-        ShowWindow(st.hwnd, SW_HIDE);
+        let _ = ShowWindow(st.hwnd, SW_HIDE);
     }
 }
 
 /// 悬浮球当前是否可见。
 pub unsafe fn is_visible() -> bool {
-    if BALL.is_null() {
-        false
-    } else {
-        IsWindowVisible((*BALL).hwnd).as_bool()
-    }
+    let ptr = ball_ptr();
+    !ptr.is_null() && IsWindowVisible((*ptr).hwnd).as_bool()
 }
 
 pub struct BallState {
@@ -83,11 +104,11 @@ impl BallState {
         let size_px = (BALL_SIZE as f32 * scale).ceil() as i32;
         let screen = GetDC(None);
         let pair = gdi::make_dib_pair(screen, size_px, size_px);
-        ReleaseDC(None, screen);
+        let _ = ReleaseDC(None, screen);
         let Some((bmp, bits)) = pair else {
             return;
         };
-        SelectObject(self.mem_dc, bmp);
+        let _ = SelectObject(self.mem_dc, bmp);
         if !self._dib_bmp.is_invalid() {
             let _ = DeleteObject(self._dib_bmp);
         }
@@ -97,20 +118,19 @@ impl BallState {
         self.scale = scale;
         self.size_px = size_px;
     }
-}
 
-static mut BALL: *mut BallState = std::ptr::null_mut();
-
-impl BallState {
-    pub fn create() -> &'static mut BallState {
+    pub fn create() {
         let class = w!("FloatDoBallClass");
         unsafe {
+            let Ok(hinst) = GetModuleHandleW(None) else {
+                return;
+            };
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(ball_wndproc),
-                hInstance: GetModuleHandleW(None).unwrap().into(),
-                hCursor: LoadCursorW(None, IDC_HAND).unwrap(),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
                 hbrBackground: HBRUSH(std::ptr::null_mut()),
                 lpszClassName: class,
                 ..Default::default()
@@ -126,22 +146,28 @@ impl BallState {
                 .and_then(|p| crate::settings::valid_pos(p, init_size, init_size))
                 .unwrap_or((100, 100));
 
-            let hwnd = CreateWindowExW(
+            let Ok(hwnd) = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class,
                 w!("FloatDo"),
                 WS_POPUP,
-                ball_x, ball_y, init_size, init_size,
-                None, None,
-                GetModuleHandleW(None).unwrap(),
+                ball_x,
+                ball_y,
+                init_size,
+                init_size,
                 None,
-            ).unwrap();
+                None,
+                hinst,
+                None,
+            ) else {
+                return;
+            };
 
             let screen = GetDC(None);
             let mem_dc = CreateCompatibleDC(screen);
-            ReleaseDC(None, screen);
+            let _ = ReleaseDC(None, screen);
 
-            let st = Box::leak(Box::new(BallState {
+            let st_ptr = Box::into_raw(Box::new(BallState {
                 hwnd,
                 dragging: false,
                 offset: POINT::default(),
@@ -157,7 +183,8 @@ impl BallState {
                 dib_bits: std::ptr::null_mut(),
                 _dib_bmp: HBITMAP::default(),
             }));
-            BALL = st;
+            set_ball_ptr(st_ptr);
+            let st = &mut *st_ptr;
 
             // 只创建一次离屏位图，供后续每一帧复用；尺寸按窗口实际 DPI 缩放
             let dpi = {
@@ -178,11 +205,10 @@ impl BallState {
             }
 
             // 只保留呼吸定时器；不再挂一个 16ms 什么也不做的空转定时器
-            SetTimer(hwnd, TIMER_BREATH, 50, None);
-            ShowWindow(hwnd, SW_SHOW);
+            let _ = SetTimer(hwnd, TIMER_BREATH, 50, None);
+            let _ = ShowWindow(hwnd, SW_SHOW);
             // 立即画首帧，避免定时器首次触发前显示空白
             st.render_frame();
-            st
         }
     }
 }
@@ -193,10 +219,14 @@ unsafe extern "system" fn ball_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let ptr = ball_ptr();
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
     match msg {
         // 悬浮球被拖到不同缩放比例的显示器：按新 DPI 重建位图并跟随系统建议位置
         WM_DPICHANGED => {
-            let st = &mut *BALL;
+            let st = &mut *ptr;
             let dpi = (wparam.0 & 0xFFFF) as u32;
             let suggested = lparam.0 as *const RECT;
             st.rebuild_for_dpi(dpi);
@@ -213,28 +243,32 @@ unsafe extern "system" fn ball_wndproc(
                 SWP_NOZORDER | SWP_NOACTIVATE
             };
             let _ = SetWindowPos(hwnd, None, x, y, sz, sz, flags);
-            let _ = st.render_frame();
+            st.render_frame();
             LRESULT(0)
         }
         WM_TIMER => {
-            let id = wparam.0;
-            let st = &mut *BALL;
-            if id == TIMER_BREATH {
+            let st = &mut *ptr;
+            if wparam.0 == TIMER_BREATH {
                 st.breath += 0.05 * st.breath_dir;
-                if st.breath >= 1.0 { st.breath = 1.0; st.breath_dir = -1.0; }
-                else if st.breath <= 0.0 { st.breath = 0.0; st.breath_dir = 1.0; }
+                if st.breath >= 1.0 {
+                    st.breath = 1.0;
+                    st.breath_dir = -1.0;
+                } else if st.breath <= 0.0 {
+                    st.breath = 0.0;
+                    st.breath_dir = 1.0;
+                }
                 let d = st.anim_target - st.anim_scale;
                 if d.abs() > 0.01 {
                     st.anim_scale += d * 0.3;
                 } else {
                     st.anim_scale = st.anim_target;
                 }
-                let _ = st.render_frame();
+                st.render_frame();
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let st = &mut *BALL;
+            let st = &mut *ptr;
             st.dragging = true;
             st.offset = point_from_lparam(lparam);
             st.start_pos = cursor_pos();
@@ -243,19 +277,27 @@ unsafe extern "system" fn ball_wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let st = &mut *BALL;
+            let st = &mut *ptr;
             if st.dragging {
                 let gp = cursor_pos();
                 let nx = gp.x - st.offset.x;
                 let ny = gp.y - st.offset.y;
-                SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let st = &mut *BALL;
+            let st = &mut *ptr;
             st.dragging = false;
-            ReleaseCapture();
+            let _ = ReleaseCapture();
             let end = cursor_pos();
             let dist = (end.x - st.start_pos.x).abs() + (end.y - st.start_pos.y).abs();
             if dist < 5 {
@@ -298,9 +340,11 @@ unsafe fn cursor_pos() -> POINT {
 
 unsafe fn snap_to_edge(hwnd: HWND) {
     let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    let mut mi = MONITORINFO::default();
-    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(mon, &mut mi);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let _ = GetMonitorInfoW(mon, &mut mi);
     let work = mi.rcWork;
 
     let mut rc = RECT::default();
@@ -312,27 +356,46 @@ unsafe fn snap_to_edge(hwnd: HWND) {
 
     let dist_left = x - work.left;
     let dist_right = work.right - (x + w);
-    let target_x = if dist_left < dist_right { work.left } else { work.right - w };
+    let target_x = if dist_left < dist_right {
+        work.left
+    } else {
+        work.right - w
+    };
     let target_y = y.max(work.top).min(work.bottom - h);
-    SetWindowPos(hwnd, None, target_x, target_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        target_x,
+        target_y,
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
     // 贴边结束即记住位置
     crate::settings::set_ball_pos([target_x, target_y]);
 }
 
 unsafe fn show_ball_menu(hwnd: HWND, pt: POINT) {
-    let menu = CreatePopupMenu().unwrap();
-    AppendMenuW(menu, MF_STRING, 1, w!("隐藏悬浮球"));
-    AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    AppendMenuW(menu, MF_STRING, 2, w!("退出程序"));
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let _ = AppendMenuW(menu, MF_STRING, 1, w!("隐藏悬浮球"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, 2, w!("退出程序"));
     let cmd = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_NONOTIFY,
-        pt.x, pt.y, 0, hwnd, None,
-    ).0 as u32;
-    DestroyMenu(menu);
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    )
+    .0 as u32;
+    let _ = DestroyMenu(menu);
     match cmd {
-        1 => { hide_ball(); }
-        2 => { PostQuitMessage(0); }
+        1 => hide_ball(),
+        2 => PostQuitMessage(0),
         _ => {}
     }
 }

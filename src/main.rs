@@ -2,8 +2,6 @@
 //! 无 Python / Qt / 任何 GUI 框架，直接 Win32 API + GDI 自绘。
 
 #![windows_subsystem = "windows"]
-#![allow(unused_must_use)]
-#![allow(unused_variables)]
 
 mod ball;
 mod emoji;
@@ -15,6 +13,9 @@ mod taskwin;
 mod tray;
 mod tsf;
 
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
@@ -22,10 +23,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 
 /// 单实例互斥量名称（Local\ 作用域：同一登录会话内唯一）。
-const SINGLE_INSTANCE_MUTEX: windows::core::PCWSTR = w!("Local\\FloatDo_SingleInstance");
+const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\FloatDo_SingleInstance");
 /// 第二个实例用来唤醒首实例任务窗口的自定义消息。
 pub const WM_FLOATDO_SHOW: u32 = WM_APP + 1;
 
@@ -34,6 +35,58 @@ static TRAY_HWND: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_m
 static TRAY_ICON: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// RegisterWindowMessageW("TaskbarCreated") 的动态消息号（0 表示尚未注册）。
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+fn crash_log_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    base.join("FloatDo").join("crash.log")
+}
+
+/// 安装 panic 钩子：记录时间、位置与信息到 %LOCALAPPDATA%\FloatDo\crash.log，
+/// 并弹窗告知用户。release 下 panic = "abort" 且没有控制台，没有这段兜底就是静默消失。
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "未知位置".to_string());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "未知错误".to_string());
+        let path = crash_log_path();
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "[{}] panic at {}: {}", ts, location, msg);
+        }
+        let text: Vec<u16> = format!(
+            "程序遇到错误，即将退出。\n\n{}\n\n错误日志：{}",
+            msg,
+            path.display()
+        )
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+        let title: Vec<u16> = "FloatDo 出错"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                HWND::default(),
+                PCWSTR(text.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }));
+}
 
 /// 组装托盘图标数据（启动、Explorer 重启后重建都复用这一份）。
 fn tray_nid() -> NOTIFYICONDATAW {
@@ -83,7 +136,8 @@ unsafe extern "system" fn tray_wndproc(
                 taskwin::show_current();
             }
             x if x == WM_RBUTTONUP || x == WM_RBUTTONDOWN || x == WM_CONTEXTMENU => {
-                if tray::show_menu(hwnd) {
+                let should_quit = tray::show_menu(hwnd);
+                if should_quit {
                     PostQuitMessage(0);
                 }
             }
@@ -95,6 +149,7 @@ unsafe extern "system" fn tray_wndproc(
 }
 
 fn main() {
+    install_panic_hook();
     unsafe {
         taskwin::cleanup_ime_log();
         // 单实例互斥：每个实例都会把整张任务表读进内存再整表写回，
@@ -118,11 +173,13 @@ fn main() {
 
         // 创建任务窗口 + 悬浮球
         taskwin::create(store);
-        let ball = ball::BallState::create();
+        ball::BallState::create();
 
         // 创建独立的隐藏窗口接收托盘消息
         let tray_class = w!("FloatDoTrayClass");
-        let hinst = GetModuleHandleW(None).unwrap();
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return;
+        };
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: WNDCLASS_STYLES::default(),
@@ -132,7 +189,7 @@ fn main() {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let tray_hwnd = CreateWindowExW(
+        let Ok(tray_hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             tray_class,
             w!("FloatDoTray"),
@@ -141,25 +198,30 @@ fn main() {
             None, None,
             hinst,
             None,
-        ).unwrap();
+        ) else {
+            return;
+        };
 
         // 托盘图标
         TRAY_HWND.store(tray_hwnd.0, Ordering::Relaxed);
-        let tray_icon = gdi::make_tray_icon();
-        TRAY_ICON.store(tray_icon.0, Ordering::Relaxed);
+        let tray_icon_ptr = gdi::make_tray_icon().map_or(std::ptr::null_mut(), |h| h.0);
+        TRAY_ICON.store(tray_icon_ptr, Ordering::Relaxed);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         add_tray_icon();
 
         // 消息循环
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
         }
 
-        // 清理：TrayIcon 在启动时已先注册到 atomic，这里重新取当前值
+        // 清理托盘图标与图标句柄
         let nid = tray_nid();
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        let _ = DestroyIcon(HICON(TRAY_ICON.swap(std::ptr::null_mut(), Ordering::Relaxed)));
+        let icon_ptr = TRAY_ICON.swap(std::ptr::null_mut(), Ordering::Relaxed);
+        if !icon_ptr.is_null() {
+            let _ = DestroyIcon(HICON(icon_ptr));
+        }
     }
 }

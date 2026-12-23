@@ -69,6 +69,7 @@ fn scale_rect(rect: RECT, scale: f32) -> RECT {
 
 /// 抗锯齿圆角矩形描边（只画轮廓，不填充内部）。只扫描边缘附近像素，开销很小。
 /// rect / radius / width 为逻辑坐标，scale 为 DPI 缩放比例。
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn stroke_round_rect_aa(
     px: *mut u32,
     stride: i32,
@@ -175,11 +176,12 @@ pub unsafe fn text_out(hdc: HDC, text: &str, x: i32, y: i32, color: COLORREF, fo
     SetTextColor(hdc, color);
     SetBkMode(hdc, TRANSPARENT);
     let wide: Vec<u16> = text.encode_utf16().collect();
-    TextOutW(hdc, x, y, &wide);
+    let _ = TextOutW(hdc, x, y, &wide);
     SelectObject(hdc, old);
 }
 
 /// 填充 + 描边的抗锯齿圆角矩形（逐像素写入 DIB，clip 为逻辑坐标裁剪区域）。
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn round_rect_aa(
     px: *mut u32,
     stride: i32,
@@ -394,7 +396,7 @@ pub unsafe fn blit_bgra(hdc: HDC, dst: RECT, px: &[u8], w: i32, h: i32) {
     bmi.bmiHeader.biHeight = -h; // 自上而下
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
 
     let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
     let hdc_screen = GetDC(None);
@@ -413,10 +415,10 @@ pub unsafe fn blit_bgra(hdc: HDC, dst: RECT, px: &[u8], w: i32, h: i32) {
         };
         let dw = dst.right - dst.left;
         let dh = dst.bottom - dst.top;
-        AlphaBlend(hdc, dst.left, dst.top, dw, dh, hdc_mem, 0, 0, w, h, blend);
+        let _ = AlphaBlend(hdc, dst.left, dst.top, dw, dh, hdc_mem, 0, 0, w, h, blend);
         SelectObject(hdc_mem, old);
-        DeleteObject(hbmp);
-        DeleteDC(hdc_mem);
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(hdc_mem);
     }
     ReleaseDC(None, hdc_screen);
 }
@@ -467,6 +469,7 @@ fn dist_to_seg(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
 }
 
 /// 抗锯齿的 V 形箭头（< / >），point_left 表示箭头朝左。
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_chevron_aa(
     px: *mut u32,
     stride: i32,
@@ -578,7 +581,7 @@ pub unsafe fn make_dib_pair(
     bmi.bmiHeader.biHeight = -h; // 自上而下
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
     let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
     match CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
         Ok(bmp) if !bits.is_null() => Some((bmp, bits)),
@@ -618,6 +621,128 @@ pub unsafe fn push_layered_mem(hwnd: HWND, mem_dc: HDC, w: i32, h: i32) {
     );
 }
 
+/// 生成托盘图标（32x32 紫色圆点 + 白色高光）。
+/// 关键：AND 掩码 黑(0)=不透明、白(1)=透明；颜色位图直接写 BGRA 带 alpha。
+/// 任何 GDI 资源创建失败时返回 None，由调用方决定是否跳过托盘图标。
+pub unsafe fn make_tray_icon() -> Option<HICON> {
+    let size: i32 = 32;
+
+    // 1) 颜色位图：直接写 BGRA 像素（含 alpha），紫圆不透明、背景透明
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = size;
+    bmi.bmiHeader.biHeight = -size; // 自上而下
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
+
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let hdc_screen = GetDC(None);
+    let hbmp = match CreateDIBSection(hdc_screen, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(bmp) if !bits.is_null() => bmp,
+        Ok(bmp) => {
+            let _ = DeleteObject(bmp);
+            let _ = ReleaseDC(None, hdc_screen);
+            return None;
+        }
+        Err(_) => {
+            let _ = ReleaseDC(None, hdc_screen);
+            return None;
+        }
+    };
+
+    {
+        let px = bits as *mut u32;
+        let c = size as f32 / 2.0;
+        let r = size as f32 / 2.0 - 2.0; // 圆半径（留 2px 边距）
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f32 + 0.5 - c;
+                let dy = y as f32 + 0.5 - c;
+                let d = (dx * dx + dy * dy).sqrt();
+                // 默认透明（alpha=0）
+                let mut v: u32 = 0;
+                if d <= r {
+                    // 紫色 RGB(108,92,231)
+                    let (mut rr, mut gg, mut bb) = (108u32, 92u32, 231u32);
+                    // 左上白色高光
+                    let hx = c - r * 0.35;
+                    let hy = c - r * 0.45;
+                    let hd = ((x as f32 - hx).powi(2) + (y as f32 - hy).powi(2)).sqrt();
+                    if hd <= r * 0.42 {
+                        rr = 255;
+                        gg = 255;
+                        bb = 255;
+                    }
+                    // 存 BGRA（小端内存顺序）
+                    v = (0xFFu32 << 24) | (rr << 16) | (gg << 8) | bb;
+                }
+                *px.offset((y * size + x) as isize) = v;
+            }
+        }
+    }
+
+    // 2) 单色 AND 掩码：黑(0)=不透明、白(1)=透明
+    //    逐像素写，与颜色圆用完全相同的判定，保证掩码和颜色 100% 一致
+    let mask = CreateBitmap(size, size, 1, 1, None);
+    {
+        let c = size as f32 / 2.0;
+        let r = size as f32 / 2.0 - 2.0;
+        // 每行按 4 字节对齐（1bpp，size=32 正好一行 4 字节）
+        let row_bytes = (size + 31) / 32 * 4;
+        let mut mask_bits = vec![0u8; (row_bytes * size) as usize];
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f32 + 0.5 - c;
+                let dy = y as f32 + 0.5 - c;
+                let d = (dx * dx + dy * dy).sqrt();
+                // 圆内 = 不透明 = 位 0（黑）；圆外 = 透明 = 位 1（白）
+                // 1bpp 位图：bit 1 = 白色 = 透明，bit 0 = 黑色 = 不透明
+                if d > r {
+                    // 透明 → 位设为 1
+                    let byte_idx = (y * row_bytes + x / 8) as usize;
+                    let bit = 7 - (x % 8);
+                    mask_bits[byte_idx] |= 1u8 << bit;
+                }
+            }
+        }
+        // 用 SetDIBits 写入掩码位图
+        let mut mask_bmi = BITMAPINFO::default();
+        mask_bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        mask_bmi.bmiHeader.biWidth = size;
+        mask_bmi.bmiHeader.biHeight = -size; // 自上而下
+        mask_bmi.bmiHeader.biPlanes = 1;
+        mask_bmi.bmiHeader.biBitCount = 1;
+        mask_bmi.bmiHeader.biCompression = BI_RGB.0;
+        let hdc_tmp = CreateCompatibleDC(hdc_screen);
+        let _ = SetDIBits(
+            hdc_tmp,
+            mask,
+            0,
+            size as u32,
+            mask_bits.as_ptr() as *const core::ffi::c_void,
+            &mask_bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(hdc_tmp);
+    }
+
+    let iconinfo = ICONINFO {
+        fIcon: BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask,
+        hbmColor: hbmp,
+    };
+    let icon = CreateIconIndirect(&iconinfo).ok();
+
+    let _ = DeleteObject(mask);
+    let _ = DeleteObject(hbmp);
+    let _ = ReleaseDC(None, hdc_screen);
+
+    icon
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,14 +765,14 @@ mod tests {
             let sample: Vec<u16> = "测试Ag".encode_utf16().collect();
             let mut sz_mapped = SIZE::default();
             let oldf = SelectObject(mem, font);
-            GetTextExtentPoint32W(mem, &sample, &mut sz_mapped);
+            let _ = GetTextExtentPoint32W(mem, &sample, &mut sz_mapped);
             SelectObject(mem, oldf);
             let (plain_bmp, _) = make_dib_pair(screen, 380, 550).unwrap();
             let mem_plain = CreateCompatibleDC(screen);
             let old_plain = SelectObject(mem_plain, plain_bmp);
             let mut sz_plain = SIZE::default();
             let oldf2 = SelectObject(mem_plain, font);
-            GetTextExtentPoint32W(mem_plain, &sample, &mut sz_plain);
+            let _ = GetTextExtentPoint32W(mem_plain, &sample, &mut sz_plain);
             SelectObject(mem_plain, oldf2);
             assert!(
                 (sz_mapped.cx - sz_plain.cx).abs() <= 2,
@@ -688,7 +813,7 @@ mod tests {
 
             // 2) AlphaBlend（emoji 贴图）：逻辑 24×24 在 (100,100) 应占物理 36×36 @ (150,150)
             let mut emoji = vec![0u8; 24 * 24 * 4];
-            for p in emoji.chunks_exact_mut(4) {
+            for p in emoji.as_chunks_mut::<4>().0 {
                 p[0] = 0;
                 p[1] = 0;
                 p[2] = 255;
@@ -734,114 +859,3 @@ mod tests {
         }
     }
 }
-
-/// 生成托盘图标（32x32 紫色圆点 + 白色高光）。
-/// 关键：AND 掩码 黑(0)=不透明、白(1)=透明；颜色位图直接写 BGRA 带 alpha。
-pub unsafe fn make_tray_icon() -> HICON {
-    let size: i32 = 32;
-
-    // 1) 颜色位图：直接写 BGRA 像素（含 alpha），紫圆不透明、背景透明
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = size;
-    bmi.bmiHeader.biHeight = -size; // 自上而下
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
-
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    let hdc_screen = GetDC(None);
-    let hbmp = CreateDIBSection(hdc_screen, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
-
-    if !bits.is_null() {
-        let px = bits as *mut u32;
-        let c = size as f32 / 2.0;
-        let r = size as f32 / 2.0 - 2.0; // 圆半径（留 2px 边距）
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f32 + 0.5 - c;
-                let dy = y as f32 + 0.5 - c;
-                let d = (dx * dx + dy * dy).sqrt();
-                // 默认透明（alpha=0）
-                let mut v: u32 = 0;
-                if d <= r {
-                    // 紫色 RGB(108,92,231)
-                    let (mut rr, mut gg, mut bb) = (108u32, 92u32, 231u32);
-                    // 左上白色高光
-                    let hx = c - r * 0.35;
-                    let hy = c - r * 0.45;
-                    let hd = ((x as f32 - hx).powi(2) + (y as f32 - hy).powi(2)).sqrt();
-                    if hd <= r * 0.42 {
-                        rr = 255;
-                        gg = 255;
-                        bb = 255;
-                    }
-                    // 存 BGRA（小端内存顺序）
-                    v = (0xFFu32 << 24) | (rr << 16) | (gg << 8) | bb;
-                }
-                *px.offset((y * size + x) as isize) = v;
-            }
-        }
-    }
-
-    // 2) 单色 AND 掩码：黑(0)=不透明、白(1)=透明
-    //    逐像素写，与颜色圆用完全相同的判定，保证掩码和颜色 100% 一致
-    let mask = CreateBitmap(size, size, 1, 1, None);
-    {
-        let c = size as f32 / 2.0;
-        let r = size as f32 / 2.0 - 2.0;
-        // 每行按 4 字节对齐（1bpp，size=32 正好一行 4 字节）
-        let row_bytes = ((size + 31) / 32) * 4;
-        let mut mask_bits = vec![0u8; (row_bytes * size) as usize];
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f32 + 0.5 - c;
-                let dy = y as f32 + 0.5 - c;
-                let d = (dx * dx + dy * dy).sqrt();
-                // 圆内 = 不透明 = 位 0（黑）；圆外 = 透明 = 位 1（白）
-                // 1bpp 位图：bit 1 = 白色 = 透明，bit 0 = 黑色 = 不透明
-                if d > r {
-                    // 透明 → 位设为 1
-                    let byte_idx = (y * row_bytes + x / 8) as usize;
-                    let bit = 7 - (x % 8);
-                    mask_bits[byte_idx] |= 1u8 << bit;
-                }
-            }
-        }
-        // 用 SetDIBits 写入掩码位图
-        let mut mask_bmi = BITMAPINFO::default();
-        mask_bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        mask_bmi.bmiHeader.biWidth = size;
-        mask_bmi.bmiHeader.biHeight = -size; // 自上而下
-        mask_bmi.bmiHeader.biPlanes = 1;
-        mask_bmi.bmiHeader.biBitCount = 1;
-        mask_bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
-        let hdc_tmp = CreateCompatibleDC(hdc_screen);
-        SetDIBits(
-            hdc_tmp,
-            mask,
-            0,
-            size as u32,
-            mask_bits.as_ptr() as *const core::ffi::c_void,
-            &mask_bmi,
-            DIB_RGB_COLORS,
-        );
-        DeleteDC(hdc_tmp);
-    }
-
-    let iconinfo = ICONINFO {
-        fIcon: BOOL(1),
-        xHotspot: 0,
-        yHotspot: 0,
-        hbmMask: mask,
-        hbmColor: hbmp,
-    };
-    let icon = CreateIconIndirect(&iconinfo).unwrap();
-
-    DeleteObject(mask);
-    DeleteObject(hbmp);
-    ReleaseDC(None, hdc_screen);
-
-    icon
-}
-

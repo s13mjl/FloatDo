@@ -3,7 +3,8 @@
 use crate::gdi::{self, rgb};
 use crate::store::{short_date, TaskStore, today};
 use chrono::{Datelike, Local, NaiveDate};
-use std::sync::{Arc, Mutex};
+use std::cell::Cell;
+use std::sync::{Arc, Mutex, MutexGuard};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -182,19 +183,54 @@ struct CalState {
     scale: f32,
 }
 
-static mut TASKWIN: *mut TaskWinState = std::ptr::null_mut();
-static mut CAL: *mut CalState = std::ptr::null_mut();
-static mut CAL_HIDE_AT: Option<std::time::Instant> = None;
+// 窗口状态只在 UI 线程访问：用线程局部 Cell 保存指针，避免静态可变全局引用的未定义行为。
+thread_local! {
+    static TASKWIN: Cell<*mut TaskWinState> = const { Cell::new(std::ptr::null_mut()) };
+    static CAL: Cell<*mut CalState> = const { Cell::new(std::ptr::null_mut()) };
+    static CAL_HIDE_AT: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+fn taskwin_ptr() -> *mut TaskWinState {
+    TASKWIN.with(|c| c.get())
+}
+
+fn set_taskwin_ptr(ptr: *mut TaskWinState) {
+    TASKWIN.with(|c| c.set(ptr));
+}
+
+fn cal_ptr() -> *mut CalState {
+    CAL.with(|c| c.get())
+}
+
+fn set_cal_ptr(ptr: *mut CalState) {
+    CAL.with(|c| c.set(ptr));
+}
+
+fn cal_hide_at() -> Option<std::time::Instant> {
+    CAL_HIDE_AT.with(|c| c.get())
+}
+
+fn set_cal_hide_at(v: Option<std::time::Instant>) {
+    CAL_HIDE_AT.with(|c| c.set(v));
+}
+
+/// 任务存储锁：即使某次持锁 panic 导致锁中毒，也继续使用内部数据而不是再次崩溃。
+fn lock_store(s: &TaskWinState) -> MutexGuard<'_, TaskStore> {
+    s.store.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub fn create(store: Arc<Mutex<TaskStore>>) {
     let class = w!("FloatDoTaskClass");
     unsafe {
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return;
+        };
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(task_wndproc),
-            hInstance: GetModuleHandleW(None).unwrap().into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH(std::ptr::null_mut()),
             lpszClassName: class,
             ..Default::default()
@@ -215,16 +251,18 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             None => (CW_USEDEFAULT, CW_USEDEFAULT),
         };
 
-        let hwnd = CreateWindowExW(
+        let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             class,
             w!("待办事项"),
             WS_POPUP,
             win_x, win_y, init_w, init_h,
             None, None,
-            GetModuleHandleW(None).unwrap(),
+            hinst,
             None,
-        ).unwrap();
+        ) else {
+            return;
+        };
 
         let font_title = gdi::make_font(-20, true, false);
         let font_header = gdi::make_font(-13, true, false);
@@ -235,14 +273,14 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
 
         let screen = GetDC(None);
         let mem_dc = CreateCompatibleDC(screen);
-        ReleaseDC(None, screen);
+        let _ = ReleaseDC(None, screen);
 
         let dpi = {
             let d = GetDpiForWindow(hwnd);
             if d == 0 { sys_dpi } else { d }
         };
 
-        let st = Box::leak(Box::new(TaskWinState {
+        let st_ptr = Box::into_raw(Box::new(TaskWinState {
             hwnd,
             store,
             input_visible: false,
@@ -283,7 +321,8 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             _cache_bmp: HBITMAP::default(),
             cache_valid: false,
         }));
-        TASKWIN = st;
+        set_taskwin_ptr(st_ptr);
+        let st = &mut *st_ptr;
         rebuild_task_buffers(st, dpi);
 
         // 窗口实际物理尺寸与创建时估算不一致时校准（跨 DPI 显示器启动）
@@ -310,24 +349,26 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(cal_wndproc),
-            hInstance: GetModuleHandleW(None).unwrap().into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH(std::ptr::null_mut()),
             lpszClassName: cal_class,
             ..Default::default()
         };
         RegisterClassExW(&cal_wc);
 
-        let cal_hwnd = CreateWindowExW(
+        let Ok(cal_hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             cal_class,
             w!("选择日期"),
             WS_POPUP,
             0, 0, CAL_W, CAL_H,
             hwnd, None,
-            GetModuleHandleW(None).unwrap(),
+            hinst,
             None,
-        ).unwrap();
+        ) else {
+            return;
+        };
         let cal_dpi = {
             let d = GetDpiForWindow(cal_hwnd);
             if d == 0 { dpi } else { d }
@@ -344,7 +385,7 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
         );
 
         let now = Local::now();
-        CAL = Box::leak(Box::new(CalState {
+        set_cal_ptr(Box::into_raw(Box::new(CalState {
             hwnd: cal_hwnd,
             view_year: now.year(),
             view_month: now.month(),
@@ -353,7 +394,7 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
             font_day: gdi::make_font(-14, false, false),
             font_week: gdi::make_font(-12, false, false),
             scale: cal_scale,
-        }));
+        })));
     }
 }
 
@@ -399,13 +440,14 @@ unsafe fn rebuild_task_buffers(s: &mut TaskWinState, dpi: u32) {
 
 pub fn show_current() {
     unsafe {
-        if !TASKWIN.is_null() {
-            let st = &mut *TASKWIN;
-            ShowWindow(st.hwnd, SW_SHOW);
-            SetForegroundWindow(st.hwnd);
-            SetFocus(st.hwnd);
+        let ptr = taskwin_ptr();
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            let _ = ShowWindow(st.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(st.hwnd);
+            let _ = SetFocus(st.hwnd);
             reset_caret(st.hwnd, st);
-            InvalidateRect(st.hwnd, None, false);
+            let _ = InvalidateRect(st.hwnd, None, false);
             // 同步画出首帧，避免分层窗口在 UpdateLayeredWindow 之前呈现为透明
             let _ = UpdateWindow(st.hwnd);
         }
@@ -414,20 +456,22 @@ pub fn show_current() {
 
 pub fn hide_current() {
     unsafe {
-        if !TASKWIN.is_null() {
-            let st = &mut *TASKWIN;
+        let ptr = taskwin_ptr();
+        if !ptr.is_null() {
+            let st = &mut *ptr;
             let _ = KillTimer(st.hwnd, TIMER_CARET);
             st.caret_on = false;
             st.composing = false;
             st.comp_str.clear();
             hide_calendar();
-            ShowWindow(st.hwnd, SW_HIDE);
+            let _ = ShowWindow(st.hwnd, SW_HIDE);
         }
     }
 }
 
-unsafe fn st() -> &'static mut TaskWinState {
-    &mut *TASKWIN
+/// 取当前任务窗口状态；仅在窗口已创建后调用。
+unsafe fn st<'a>() -> &'a mut TaskWinState {
+    &mut *taskwin_ptr()
 }
 
 fn list_top(s: &TaskWinState) -> i32 {
@@ -491,15 +535,15 @@ fn sb_metrics_for(s: &TaskWinState, count: usize) -> Option<SbMetrics> {
 }
 
 fn sb_metrics(s: &TaskWinState) -> Option<SbMetrics> {
-    sb_metrics_for(s, s.store.lock().unwrap().count())
+    sb_metrics_for(s, lock_store(s).count())
 }
 
 fn over_scrollbar(s: &TaskWinState, p: POINT) -> bool {
-    sb_metrics(s).map_or(false, |m| in_rect(m.track, p))
+    sb_metrics(s).is_some_and(|m| in_rect(m.track, p))
 }
 
 /// 输入框右侧「日期」胶囊的矩形。
-fn chip_rect(s: &TaskWinState) -> RECT {
+fn chip_rect(_s: &TaskWinState) -> RECT {
     let in_y = TITLE_H + HEADER_H;
     let cy = in_y + INPUT_H / 2;
     RECT {
@@ -592,7 +636,7 @@ unsafe fn measure_input_widths(s: &TaskWinState) -> Vec<i32> {
         prefix.push(ch);
         let mut sz = SIZE::default();
         let wide: Vec<u16> = prefix.encode_utf16().collect();
-        GetTextExtentPoint32W(hdc, &wide, &mut sz);
+        let _ = GetTextExtentPoint32W(hdc, &wide, &mut sz);
         widths.push(sz.cx.max(0));
     }
     SelectObject(hdc, old);
@@ -758,7 +802,7 @@ unsafe fn caret_from_x(s: &TaskWinState, x: i32) -> usize {
     let mut lo = 0usize;
     let mut hi = n;
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         if widths[mid] <= local {
             lo = mid;
         } else {
@@ -862,12 +906,12 @@ unsafe fn text_extent(hdc: HDC, font: HFONT, text: &str) -> (i32, i32) {
     let mut sz = SIZE::default();
     if text.is_empty() {
         let sample: Vec<u16> = "Ag".encode_utf16().collect();
-        GetTextExtentPoint32W(hdc, &sample, &mut sz);
+        let _ = GetTextExtentPoint32W(hdc, &sample, &mut sz);
         SelectObject(hdc, old);
         (0, if sz.cy > 0 { sz.cy } else { 20 })
     } else {
         let wide: Vec<u16> = text.encode_utf16().collect();
-        GetTextExtentPoint32W(hdc, &wide, &mut sz);
+        let _ = GetTextExtentPoint32W(hdc, &wide, &mut sz);
         SelectObject(hdc, old);
         (sz.cx, if sz.cy > 0 { sz.cy } else { 20 })
     }
@@ -883,7 +927,7 @@ unsafe fn ime_string(himc: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String>
     if bytes <= 0 {
         return None;
     }
-    let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
     let got = ImmGetCompositionStringW(
         himc,
         kind,
@@ -924,7 +968,7 @@ unsafe fn position_ime_window(hwnd: HWND, s: &TaskWinState) {
 /// 输入框光标的屏幕矩形，供输入法定位候选框。
 pub fn tsf_caret_rect() -> RECT {
     unsafe {
-        if TASKWIN.is_null() {
+        if taskwin_ptr().is_null() {
             return RECT { left: 0, top: 0, right: 1, bottom: 1 };
         }
         let s = st();
@@ -954,7 +998,7 @@ pub fn tsf_caret_rect() -> RECT {
 /// 输入框的屏幕矩形。
 pub fn tsf_input_rect() -> RECT {
     unsafe {
-        if TASKWIN.is_null() {
+        if taskwin_ptr().is_null() {
             return RECT::default();
         }
         let s = st();
@@ -974,7 +1018,7 @@ pub fn tsf_input_rect() -> RECT {
 
 pub fn tsf_begin_composition() {
     unsafe {
-        if TASKWIN.is_null() {
+        if taskwin_ptr().is_null() {
             return;
         }
         let s = st();
@@ -993,7 +1037,7 @@ pub fn tsf_begin_composition() {
 
 pub fn tsf_update_composition(text: String) {
     unsafe {
-        if TASKWIN.is_null() {
+        if taskwin_ptr().is_null() {
             return;
         }
         let s = st();
@@ -1008,7 +1052,7 @@ pub fn tsf_update_composition(text: String) {
 
 pub fn tsf_end_composition(committed: Option<String>) {
     unsafe {
-        if TASKWIN.is_null() {
+        if taskwin_ptr().is_null() {
             return;
         }
         let s = st();
@@ -1091,9 +1135,9 @@ unsafe fn begin_edit(task: &crate::store::Task) {
     s.composing = false;
     s.comp_str.clear();
     let hwnd = s.hwnd;
-    SetFocus(hwnd);
+    let _ = SetFocus(hwnd);
     reset_caret(hwnd, s);
-    InvalidateRect(hwnd, None, false);
+    let _ = InvalidateRect(hwnd, None, false);
 }
 
 // ---------- 日期选择弹层（全自绘） ----------
@@ -1187,22 +1231,24 @@ fn cal_hit(cal: &CalState, p: POINT) -> i32 {
 }
 
 unsafe fn hide_calendar() {
-    if !CAL.is_null() {
-        ShowWindow((*CAL).hwnd, SW_HIDE);
-        CAL_HIDE_AT = Some(std::time::Instant::now());
+    let ptr = cal_ptr();
+    if !ptr.is_null() {
+        let _ = ShowWindow((*ptr).hwnd, SW_HIDE);
+        set_cal_hide_at(Some(std::time::Instant::now()));
     }
 }
 
 unsafe fn toggle_calendar(main: HWND) {
-    if CAL.is_null() {
+    let ptr = cal_ptr();
+    if ptr.is_null() {
         return;
     }
-    if IsWindowVisible((*CAL).hwnd).as_bool() {
+    if IsWindowVisible((*ptr).hwnd).as_bool() {
         hide_calendar();
         return;
     }
     // 弹层刚因点击别处而关闭时，不要被同一次点击立刻重新打开
-    if let Some(t) = CAL_HIDE_AT {
+    if let Some(t) = cal_hide_at() {
         if t.elapsed() < std::time::Duration::from_millis(150) {
             return;
         }
@@ -1212,7 +1258,7 @@ unsafe fn toggle_calendar(main: HWND) {
 
 /// 在日期胶囊下方（空间不足时上方）弹出日历。
 unsafe fn show_calendar(main: HWND) {
-    let cal = &mut *CAL;
+    let cal = &mut *cal_ptr();
     let s = st();
     let base = s
         .input_date
@@ -1241,9 +1287,11 @@ unsafe fn show_calendar(main: HWND) {
     let _ = ClientToScreen(main, &mut above);
 
     let mon = MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST);
-    let mut mi = MONITORINFO::default();
-    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(mon, &mut mi);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let _ = GetMonitorInfoW(mon, &mut mi);
     let work = mi.rcWork;
 
     let x = below.x.clamp(work.left, (work.right - cw).max(work.left));
@@ -1253,11 +1301,11 @@ unsafe fn show_calendar(main: HWND) {
         (above.y - ch).max(work.top)
     };
 
-    SetWindowPos(cal.hwnd, HWND_TOPMOST, x, y, cw, ch, SWP_NOACTIVATE);
-    ShowWindow(cal.hwnd, SW_SHOW);
-    SetForegroundWindow(cal.hwnd);
-    SetFocus(cal.hwnd);
-    InvalidateRect(cal.hwnd, None, false);
+    let _ = SetWindowPos(cal.hwnd, HWND_TOPMOST, x, y, cw, ch, SWP_NOACTIVATE);
+    let _ = ShowWindow(cal.hwnd, SW_SHOW);
+    let _ = SetForegroundWindow(cal.hwnd);
+    let _ = SetFocus(cal.hwnd);
+    let _ = InvalidateRect(cal.hwnd, None, false);
     // 分层窗口必须先 UpdateLayeredWindow 才有内容，强制立即画首帧
     let _ = UpdateWindow(cal.hwnd);
 }
@@ -1268,18 +1316,18 @@ unsafe fn apply_date(date: Option<String>) {
     s.input_date = date;
     let main = s.hwnd;
     hide_calendar();
-    InvalidateRect(main, None, false);
-    SetForegroundWindow(main);
-    SetFocus(main);
+    let _ = InvalidateRect(main, None, false);
+    let _ = SetForegroundWindow(main);
+    let _ = SetFocus(main);
     reset_caret(main, s);
 }
 
 /// 鼠标是否位于某张任务卡片上（用于切换手形光标，卡片可点击编辑）。
 fn over_card_action(s: &TaskWinState, x: i32, y: i32) -> bool {
-    if x < MARGIN_X || x > WIN_W - MARGIN_X {
+    if !(MARGIN_X..=WIN_W - MARGIN_X).contains(&x) {
         return false;
     }
-    let count = s.store.lock().unwrap().count() as i32;
+    let count = lock_store(s).count() as i32;
     let top = list_top(s) - s.scroll_y;
     for idx in 0..count {
         let y0 = top + idx * (CARD_H + CARD_GAP);
@@ -1322,7 +1370,7 @@ unsafe extern "system" fn task_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if TASKWIN.is_null() {
+    if taskwin_ptr().is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     match msg {
@@ -1338,7 +1386,7 @@ unsafe extern "system" fn task_wndproc(
         // 分层窗口只有 UpdateLayeredWindow 过才有内容，显示时必须整窗重绘一次
         WM_SHOWWINDOW => {
             if wparam.0 != 0 {
-                InvalidateRect(hwnd, None, false);
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -1363,7 +1411,7 @@ unsafe extern "system" fn task_wndproc(
                 SWP_NOZORDER | SWP_NOACTIVATE
             };
             let _ = SetWindowPos(hwnd, None, x, y, pw, ph, flags);
-            InvalidateRect(hwnd, None, false);
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_SETFOCUS => {
@@ -1523,7 +1571,7 @@ unsafe extern "system" fn task_wndproc(
                 let open = !s.input_visible;
                 clear_input(s);
                 s.input_visible = open;
-                InvalidateRect(hwnd, None, false);
+                let _ = InvalidateRect(hwnd, None, false);
                 reset_caret(hwnd, s);
                 return LRESULT(0);
             }
@@ -1535,10 +1583,10 @@ unsafe extern "system" fn task_wndproc(
                 } else if in_rect(chip_rect(s), p) {
                     toggle_calendar(hwnd);
                 } else {
-                    SetFocus(hwnd);
+                    let _ = SetFocus(hwnd);
                     let caret = caret_from_x(s, p.x);
                     let now = std::time::Instant::now();
-                    let is_double = s.last_click_at.map_or(false, |t| {
+                    let is_double = s.last_click_at.is_some_and(|t| {
                         now.duration_since(t) < std::time::Duration::from_millis(400)
                             && s.last_click_pt.x == p.x
                             && s.last_click_pt.y == p.y
@@ -1578,36 +1626,36 @@ unsafe extern "system" fn task_wndproc(
                     } else {
                         s.scroll_y = (s.scroll_y + page).clamp(0, m.maxs);
                     }
-                    InvalidateRect(hwnd, None, false);
+                    let _ = InvalidateRect(hwnd, None, false);
                     return LRESULT(0);
                 }
             }
             let top = list_top(s) - s.scroll_y;
-            let tasks = s.store.lock().unwrap().all();
-            let mut idx = 0i32;
-            for task in &tasks {
+            let tasks = lock_store(s).all();
+            for (idx, task) in tasks.iter().enumerate() {
+                let idx = idx as i32;
                 let y0 = top + idx * (CARD_H + CARD_GAP);
                 let y1 = y0 + CARD_H;
                 if p.y >= y0 && p.y <= y1 {
                     if p.x >= MARGIN_X + 15 && p.x <= MARGIN_X + 15 + 22 {
                         let id = task.id.clone();
-                        let result = s.store.lock().unwrap().toggle(&id);
+                        let result = lock_store(s).toggle(&id);
                         if let Err(e) = result {
                             show_save_error(hwnd, &e);
                         }
-                        InvalidateRect(hwnd, None, false);
+                        let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
                     if p.x >= WIN_W - MARGIN_X - 24 - 12 && p.x <= WIN_W - MARGIN_X {
                         let id = task.id.clone();
-                        let result = s.store.lock().unwrap().delete(&id);
+                        let result = lock_store(s).delete(&id);
                         if let Err(e) = result {
                             show_save_error(hwnd, &e);
                         }
                         if s.editing_id.as_deref() == Some(id.as_str()) {
                             clear_input(s);
                         }
-                        InvalidateRect(hwnd, None, false);
+                        let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
                     // 卡片其余区域 → 编辑该任务的文本与日期
@@ -1615,12 +1663,11 @@ unsafe extern "system" fn task_wndproc(
                         let target = task.clone();
                         begin_edit(&target);
                     } else {
-                        SetFocus(hwnd);
+                        let _ = SetFocus(hwnd);
                         reset_caret(hwnd, s);
                     }
                     return LRESULT(0);
                 }
-                idx += 1;
             }
             LRESULT(0)
         }
@@ -1639,7 +1686,7 @@ unsafe extern "system" fn task_wndproc(
                     // 位置没变就不重绘，避免拖动时每来一个鼠标事件都整窗重画
                     if new_y != s.scroll_y {
                         s.scroll_y = new_y;
-                        InvalidateRect(hwnd, None, false);
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
             }
@@ -1656,7 +1703,7 @@ unsafe extern "system" fn task_wndproc(
                 let _ = GetCursorPos(&mut gp);
                 let nx = gp.x - s.drag_off.x;
                 let ny = gp.y - s.drag_off.y;
-                SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
             LRESULT(0)
         }
@@ -1677,14 +1724,12 @@ unsafe extern "system" fn task_wndproc(
                     } else {
                         IDC_IBEAM
                     }
-                } else if over_card_action(s, p.x, p.y) {
-                    IDC_HAND
-                } else if over_scrollbar(s, p) {
+                } else if over_card_action(s, p.x, p.y) || over_scrollbar(s, p) {
                     IDC_HAND
                 } else {
                     IDC_ARROW
                 };
-                SetCursor(LoadCursorW(None, icon).unwrap_or_default());
+                let _ = SetCursor(LoadCursorW(None, icon).unwrap_or_default());
                 return LRESULT(1);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1693,7 +1738,7 @@ unsafe extern "system" fn task_wndproc(
             let s = st();
             if s.sb_dragging {
                 s.sb_dragging = false;
-                ReleaseCapture();
+                let _ = ReleaseCapture();
                 return LRESULT(0);
             }
             if s.text_dragging {
@@ -1701,7 +1746,7 @@ unsafe extern "system" fn task_wndproc(
                 if s.sel_anchor == Some(s.input_caret) {
                     s.sel_anchor = None;
                 }
-                ReleaseCapture();
+                let _ = ReleaseCapture();
                 invalidate_input(hwnd);
                 return LRESULT(0);
             }
@@ -1713,7 +1758,7 @@ unsafe extern "system" fn task_wndproc(
                 }
             }
             s.dragging = false;
-            ReleaseCapture();
+            let _ = ReleaseCapture();
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
@@ -1726,7 +1771,7 @@ unsafe extern "system" fn task_wndproc(
         WM_MOUSEWHEEL => {
             let s = st();
             let delta = ((wparam.0 >> 16) as i16) as i32;
-            let maxs = scroll_max(s.store.lock().unwrap().count(), list_top(s));
+            let maxs = scroll_max(lock_store(s).count(), list_top(s));
             // 触控板平滑滚动每次只发很小的 delta（常远小于 120），
             // 直接 delta/120 会被整数除法截断成 0 导致几乎不动；
             // 这里把余量累积起来换算成像素位移，滚动手感才连续
@@ -1739,7 +1784,7 @@ unsafe extern "system" fn task_wndproc(
             s.wheel_accum = if new_y == target { acc - px * 120 } else { 0 };
             if new_y != s.scroll_y {
                 s.scroll_y = new_y;
-                InvalidateRect(hwnd, None, false);
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -1765,19 +1810,19 @@ unsafe extern "system" fn task_wndproc(
                     return LRESULT(0);
                 }
                 let changed = {
-                    let mut store = s.store.lock().unwrap();
+                    let mut store = lock_store(s);
                     if is_undo { store.undo() } else { store.redo() }
                 };
                 match changed {
                     Ok(true) => {
-                        let maxs = scroll_max(s.store.lock().unwrap().count(), list_top(s));
+                        let maxs = scroll_max(lock_store(s).count(), list_top(s));
                         s.scroll_y = s.scroll_y.clamp(0, maxs);
-                        InvalidateRect(hwnd, None, false);
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
                     Ok(false) => {}
                     Err(e) => {
                         // 内存里的任务已经变了，界面要刷新；同时提示落盘失败
-                        InvalidateRect(hwnd, None, false);
+                        let _ = InvalidateRect(hwnd, None, false);
                         show_save_error(hwnd, &e);
                     }
                 }
@@ -1910,7 +1955,7 @@ unsafe extern "system" fn task_wndproc(
                             let editing = s.editing_id.clone();
                             let priority = s.input_priority;
                             let result = {
-                                let mut store = s.store.lock().unwrap();
+                                let mut store = lock_store(s);
                                 match editing {
                                     Some(id) => store
                                         .update(&id, &title, date.as_deref(), priority)
@@ -1923,7 +1968,7 @@ unsafe extern "system" fn task_wndproc(
                             }
                         }
                         clear_input(s);
-                        InvalidateRect(hwnd, None, false);
+                        let _ = InvalidateRect(hwnd, None, false);
                         reset_caret(hwnd, s);
                     }
                     8 => {
@@ -1941,7 +1986,7 @@ unsafe extern "system" fn task_wndproc(
                     }
                     27 => {
                         clear_input(s);
-                        InvalidateRect(hwnd, None, false);
+                        let _ = InvalidateRect(hwnd, None, false);
                         reset_caret(hwnd, s);
                     }
                     _ => {
@@ -1971,7 +2016,10 @@ unsafe extern "system" fn task_wndproc(
 /// 打字时只需重绘输入框那一条区域，任务列表保持原样，避免整窗闪烁。
 unsafe fn invalidate_input(hwnd: HWND) {
     // InvalidateRect 使用物理客户区坐标
-    let scale = if TASKWIN.is_null() { 1.0 } else { (*TASKWIN).scale };
+    let scale = {
+        let ptr = taskwin_ptr();
+        if ptr.is_null() { 1.0 } else { (*ptr).scale }
+    };
     let top = TITLE_H + HEADER_H;
     let rc = RECT {
         left: 0,
@@ -1979,7 +2027,7 @@ unsafe fn invalidate_input(hwnd: HWND) {
         right: phys_px(WIN_W, scale),
         bottom: phys_px(top + INPUT_H, scale),
     };
-    InvalidateRect(hwnd, Some(&rc), false);
+    let _ = InvalidateRect(hwnd, Some(&rc), false);
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -1988,7 +2036,7 @@ unsafe fn paint(hwnd: HWND) {
     let _ = BeginPaint(hwnd, &mut ps);
 
     if s.dib_bits.is_null() || s.cache_bits.is_null() {
-        EndPaint(hwnd, &ps);
+        let _ = EndPaint(hwnd, &ps);
         return;
     }
 
@@ -2024,14 +2072,14 @@ unsafe fn paint(hwnd: HWND) {
         // GDI 文字会把 alpha 写成 0，分层窗口下必须补回不透明
         force_opaque(bits as *mut u32, row_top, row_top + INPUT_H, scale, stride, ph);
         push_layered(hwnd, mem, pw, ph);
-        EndPaint(hwnd, &ps);
+        let _ = EndPaint(hwnd, &ps);
         return;
     }
 
     let full = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
     let bg = CreateSolidBrush(rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2));
     FillRect(mem, &full, bg);
-    DeleteObject(bg);
+    let _ = DeleteObject(bg);
 
     // 标题栏
     let title_rc = RECT { left: 0, top: 0, right: WIN_W, bottom: TITLE_H };
@@ -2059,7 +2107,7 @@ unsafe fn paint(hwnd: HWND) {
 
     // 任务列表（裁剪到列表区，支持滚轮滚动）
     let top = list_top(s);
-    let tasks = s.store.lock().unwrap().all();
+    let tasks = lock_store(s).all();
     let maxs = scroll_max(tasks.len(), top);
     if s.scroll_y > maxs { s.scroll_y = maxs; }
     let saved = SaveDC(mem);
@@ -2079,7 +2127,7 @@ unsafe fn paint(hwnd: HWND) {
         gdi::round_rect_aa(bits as *mut u32, stride, clip, th, 3.0,
             rgb(172, 165, 210), rgb(172, 165, 210), 0.0, scale);
     }
-    RestoreDC(mem, saved);
+    let _ = RestoreDC(mem, saved);
 
     // 窗口外轮廓：1px 灰色细线，避免纯白背景下看不清窗口边界
     gdi::stroke_round_rect_aa(bits as *mut u32, stride, full, full, CORNER_R as f32, 1.6,
@@ -2093,7 +2141,7 @@ unsafe fn paint(hwnd: HWND) {
 
     push_layered(hwnd, mem, pw, ph);
 
-    EndPaint(hwnd, &ps);
+    let _ = EndPaint(hwnd, &ps);
 }
 
 /// 把整帧 alpha 强制为不透明（只处理指定逻辑行区间，内部换算为物理像素）。
@@ -2165,7 +2213,7 @@ unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &mut TaskWinStat
         };
         let brush = CreateSolidBrush(rgb(214, 209, 245));
         FillRect(hdc, &hl, brush);
-        DeleteObject(brush);
+        let _ = DeleteObject(brush);
     }
 
     if empty {
@@ -2191,14 +2239,14 @@ unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &mut TaskWinStat
             let brush = CreateSolidBrush(rgb(C_PURPLE.0, C_PURPLE.1, C_PURPLE.2));
             let ul = RECT { left: comp_x, top: y + line_h - 2, right: comp_x + comp_w, bottom: y + line_h - 1 };
             FillRect(hdc, &ul, brush);
-            DeleteObject(brush);
+            let _ = DeleteObject(brush);
             if !suffix.is_empty() {
                 gdi::text_out(hdc, &suffix, comp_x + comp_w, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
             }
         } else {
             gdi::text_out(hdc, &s.input_buffer, base_x, y, rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2), s.font_item);
         }
-        RestoreDC(hdc, saved);
+        let _ = RestoreDC(hdc, saved);
     }
 
     // 日期胶囊：未选日期时显示「选择日期」，已选时显示 26-11-08
@@ -2244,7 +2292,7 @@ unsafe fn draw_input_row(hwnd: HWND, hdc: HDC, px: *mut u32, s: &mut TaskWinStat
         };
         let brush = CreateSolidBrush(rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2));
         FillRect(hdc, &caret_rc, brush);
-        DeleteObject(brush);
+        let _ = DeleteObject(brush);
     }
 }
 
@@ -2287,7 +2335,7 @@ unsafe fn draw_card(
             let mut sz = SIZE::default();
             let old = SelectObject(hdc, s.font_date);
             let wide: Vec<u16> = d.encode_utf16().collect();
-            GetTextExtentPoint32W(hdc, &wide, &mut sz);
+            let _ = GetTextExtentPoint32W(hdc, &wide, &mut sz);
             SelectObject(hdc, old);
             (if sz.cx > 0 { sz.cx } else { 56 }, if sz.cy > 0 { sz.cy } else { 18 })
         }
@@ -2368,10 +2416,10 @@ unsafe extern "system" fn cal_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if CAL.is_null() {
+    if cal_ptr().is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let cal = &mut *CAL;
+    let cal = &mut *cal_ptr();
     match msg {
         WM_PAINT => {
             cal_paint(hwnd);
@@ -2395,7 +2443,7 @@ unsafe extern "system" fn cal_wndproc(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            InvalidateRect(hwnd, None, false);
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -2403,7 +2451,7 @@ unsafe extern "system" fn cal_wndproc(
             let hit = cal_hit(cal, p);
             if hit != cal.hover {
                 cal.hover = hit;
-                InvalidateRect(hwnd, None, false);
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -2425,11 +2473,11 @@ unsafe extern "system" fn cal_wndproc(
             match hit {
                 CAL_HIT_PREV => {
                     shift_month(cal, -1);
-                    InvalidateRect(hwnd, None, false);
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
                 CAL_HIT_NEXT => {
                     shift_month(cal, 1);
-                    InvalidateRect(hwnd, None, false);
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
                 CAL_HIT_TODAY => apply_date(Some(today())),
                 CAL_HIT_CLEAR => apply_date(None),
@@ -2447,8 +2495,8 @@ unsafe extern "system" fn cal_wndproc(
             if wparam.0 as u16 == VK_ESCAPE.0 {
                 let main = st().hwnd;
                 hide_calendar();
-                SetForegroundWindow(main);
-                SetFocus(main);
+                let _ = SetForegroundWindow(main);
+                let _ = SetFocus(main);
             }
             LRESULT(0)
         }
@@ -2465,10 +2513,10 @@ unsafe extern "system" fn cal_wndproc(
 }
 
 unsafe fn cal_paint(hwnd: HWND) {
-    if CAL.is_null() {
+    if cal_ptr().is_null() {
         return;
     }
-    let cal = &mut *CAL;
+    let cal = &mut *cal_ptr();
     let mut ps = PAINTSTRUCT::default();
     let _ = BeginPaint(hwnd, &mut ps);
 
@@ -2478,7 +2526,7 @@ unsafe fn cal_paint(hwnd: HWND) {
     let screen = GetDC(None);
     let Some((bmp, bits)) = gdi::make_dib_pair(screen, cw, ch) else {
         ReleaseDC(None, screen);
-        EndPaint(hwnd, &ps);
+        let _ = EndPaint(hwnd, &ps);
         return;
     };
     let mem = CreateCompatibleDC(screen);
@@ -2492,7 +2540,7 @@ unsafe fn cal_paint(hwnd: HWND) {
     let full = RECT { left: 0, top: 0, right: CAL_W, bottom: CAL_H };
     let bg = CreateSolidBrush(rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2));
     FillRect(mem, &full, bg);
-    DeleteObject(bg);
+    let _ = DeleteObject(bg);
     gdi::round_rect_aa(bits as *mut u32, cw, full, full, 12.0,
         rgb(C_WHITE.0, C_WHITE.1, C_WHITE.2), rgb(C_BORDER.0, C_BORDER.1, C_BORDER.2), 1.0, scale);
 
@@ -2546,7 +2594,7 @@ unsafe fn cal_paint(hwnd: HWND) {
             gdi::round_rect_aa(bits as *mut u32, cw, full, inner, 8.0,
                 rgb(C_HOVER.0, C_HOVER.1, C_HOVER.2), rgb(C_HOVER.0, C_HOVER.1, C_HOVER.2), 0.0, scale);
         }
-        let is_sel = sel.map_or(false, |d| {
+        let is_sel = sel.is_some_and(|d| {
             d.year() == cal.view_year && d.month() == cal.view_month && d.day() == day
         });
         let is_today = today_d.year() == cal.view_year
@@ -2607,8 +2655,8 @@ unsafe fn cal_paint(hwnd: HWND) {
     );
 
     SelectObject(mem, old_bmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
+    let _ = DeleteObject(bmp);
+    let _ = DeleteDC(mem);
     ReleaseDC(None, screen);
-    EndPaint(hwnd, &ps);
+    let _ = EndPaint(hwnd, &ps);
 }
