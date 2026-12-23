@@ -19,6 +19,25 @@ pub unsafe fn show_ball() {
         let st = &*BALL;
         ShowWindow(st.hwnd, SW_SHOW);
         SetWindowPos(st.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetTimer(st.hwnd, TIMER_BREATH, 50, None);
+    }
+}
+
+/// 隐藏悬浮球并停掉呼吸定时器（从托盘菜单调用）。
+pub unsafe fn hide_ball() {
+    if !BALL.is_null() {
+        let st = &*BALL;
+        let _ = KillTimer(st.hwnd, TIMER_BREATH);
+        ShowWindow(st.hwnd, SW_HIDE);
+    }
+}
+
+/// 悬浮球当前是否可见。
+pub unsafe fn is_visible() -> bool {
+    if BALL.is_null() {
+        false
+    } else {
+        IsWindowVisible((*BALL).hwnd).as_bool()
     }
 }
 
@@ -209,7 +228,7 @@ unsafe fn show_ball_menu(hwnd: HWND, pt: POINT) {
     ).0 as u32;
     DestroyMenu(menu);
     match cmd {
-        1 => { ShowWindow(hwnd, SW_HIDE); }
+        1 => { hide_ball(); }
         2 => { PostQuitMessage(0); }
         _ => {}
     }
