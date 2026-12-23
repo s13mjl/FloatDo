@@ -967,6 +967,11 @@ unsafe extern "system" fn task_wndproc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     match msg {
+        // 第二个实例启动时发来的唤醒消息：把已有任务窗口带到前台
+        m if m == crate::WM_FLOATDO_SHOW => {
+            show_current();
+            LRESULT(0)
+        }
         WM_PAINT => {
             paint(hwnd);
             LRESULT(0)
