@@ -75,8 +75,8 @@ pub fn set_taskwin_pos(pos: [i32; 2]) {
     let _ = settings.save();
 }
 
-/// 校验并修正记住的窗口左上角坐标：窗口必须仍与某台显示器的工作区相交，
-/// 外接屏拔掉或分辨率变化后不会丢到屏幕外；返回夹取到工作区内的坐标。
+/// 校验记住的窗口左上角坐标：窗口必须仍与某台显示器的工作区相交，
+/// 外接屏拔掉或分辨率变化后不会丢到屏幕外；位置有效时原样返回，不做贴边或夹取。
 pub unsafe fn valid_pos(pos: [i32; 2], w: i32, h: i32) -> Option<(i32, i32)> {
     let rc = RECT {
         left: pos[0],
@@ -104,7 +104,5 @@ pub unsafe fn valid_pos(pos: [i32; 2], w: i32, h: i32) -> Option<(i32, i32)> {
     {
         return None;
     }
-    let x = pos[0].clamp(work.left, (work.right - w).max(work.left));
-    let y = pos[1].clamp(work.top, (work.bottom - h).max(work.top));
-    Some((x, y))
+    Some((pos[0], pos[1]))
 }

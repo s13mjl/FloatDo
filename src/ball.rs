@@ -309,7 +309,8 @@ unsafe extern "system" fn ball_wndproc(
                 taskwin::show_current();
             } else {
                 st.anim_target = 1.0;
-                snap_to_edge(hwnd);
+                // 松手后停在原地，不再吸附到屏幕边缘
+                save_ball_pos(hwnd);
             }
             LRESULT(0)
         }
@@ -342,41 +343,12 @@ unsafe fn cursor_pos() -> POINT {
     p
 }
 
-unsafe fn snap_to_edge(hwnd: HWND) {
-    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let _ = GetMonitorInfoW(mon, &mut mi);
-    let work = mi.rcWork;
-
+/// 记住悬浮球当前所在位置（松手时的实际坐标）。
+unsafe fn save_ball_pos(hwnd: HWND) {
     let mut rc = RECT::default();
-    let _ = GetWindowRect(hwnd, &mut rc);
-    let w = rc.right - rc.left;
-    let h = rc.bottom - rc.top;
-    let x = rc.left;
-    let y = rc.top;
-
-    let dist_left = x - work.left;
-    let dist_right = work.right - (x + w);
-    let target_x = if dist_left < dist_right {
-        work.left
-    } else {
-        work.right - w
-    };
-    let target_y = y.max(work.top).min(work.bottom - h);
-    let _ = SetWindowPos(
-        hwnd,
-        None,
-        target_x,
-        target_y,
-        0,
-        0,
-        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-    );
-    // 贴边结束即记住位置
-    crate::settings::set_ball_pos([target_x, target_y]);
+    if GetWindowRect(hwnd, &mut rc).is_ok() {
+        crate::settings::set_ball_pos([rc.left, rc.top]);
+    }
 }
 
 unsafe fn show_ball_menu(hwnd: HWND, pt: POINT) {
