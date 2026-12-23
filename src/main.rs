@@ -8,6 +8,7 @@
 mod ball;
 mod emoji;
 mod gdi;
+mod settings;
 mod store;
 mod taskwin;
 mod tray;

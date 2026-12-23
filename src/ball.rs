@@ -51,12 +51,17 @@ impl BallState {
             };
             RegisterClassExW(&wc);
 
+            // 还原上次记住的位置；坐标失效时回退默认 (100, 100)
+            let (ball_x, ball_y) = crate::settings::ball_pos()
+                .and_then(|p| crate::settings::valid_pos(p, BALL_SIZE, BALL_SIZE))
+                .unwrap_or((100, 100));
+
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class,
                 w!("FloatDo"),
                 WS_POPUP,
-                100, 100, BALL_SIZE, BALL_SIZE,
+                ball_x, ball_y, BALL_SIZE, BALL_SIZE,
                 None, None,
                 GetModuleHandleW(None).unwrap(),
                 None,
@@ -188,6 +193,8 @@ unsafe fn snap_to_edge(hwnd: HWND) {
     let target_x = if dist_left < dist_right { work.left } else { work.right - w };
     let target_y = y.max(work.top).min(work.bottom - h);
     SetWindowPos(hwnd, None, target_x, target_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    // 贴边结束即记住位置
+    crate::settings::set_ball_pos([target_x, target_y]);
 }
 
 unsafe fn show_ball_menu(hwnd: HWND, pt: POINT) {

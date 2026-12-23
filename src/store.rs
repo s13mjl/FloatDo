@@ -61,31 +61,66 @@ pub struct TaskStore {
 const MAX_HISTORY: usize = 100;
 
 impl TaskStore {
-    /// 任务文件放在 exe 同目录下。
+    /// 任务数据放在 %APPDATA%\FloatDo\tasks.json；
+    /// 首次启动且新位置没有文件时，自动读取 exe 同目录的旧 tasks.txt 并复制过来。
     pub fn new() -> Self {
-        let exe = std::env::current_exe().unwrap_or_default();
-        let dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let file_path = if dir.as_os_str().is_empty() {
-            PathBuf::from("tasks.txt")
-        } else {
-            dir.join("tasks.txt")
-        };
+        let file_path = crate::settings::data_dir().join("tasks.json");
         let mut store = TaskStore {
             file_path,
             tasks: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
+        if !store.file_path.exists() {
+            store.migrate_legacy();
+        }
         store.load();
         store
     }
 
+    /// 旧版任务文件所在位置：exe 同目录的 tasks.txt。
+    fn legacy_path() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        if dir.as_os_str().is_empty() {
+            None
+        } else {
+            Some(dir.join("tasks.txt"))
+        }
+    }
+
+    /// 把旧版 tasks.txt 的数据复制到新位置；旧文件保持不动，迁移失败不影响旧文件。
+    fn migrate_legacy(&mut self) {
+        let Some(legacy) = Self::legacy_path() else {
+            return;
+        };
+        if !legacy.exists() {
+            return;
+        }
+        if let Some(tasks) = Self::parse_tasks(&legacy) {
+            self.tasks = tasks;
+            if self.save().is_err() {
+                self.tasks.clear();
+            }
+        }
+    }
+
+    fn sibling_path(&self, suffix: &str) -> PathBuf {
+        let mut name = self
+            .file_path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        name.push(suffix);
+        self.file_path.with_file_name(name)
+    }
+
     fn backup_path(&self) -> PathBuf {
-        self.file_path.with_extension("txt.bak")
+        self.sibling_path(".bak")
     }
 
     fn temp_path(&self) -> PathBuf {
-        self.file_path.with_extension("txt.tmp")
+        self.sibling_path(".tmp")
     }
 
     /// 读取并解析一个任务文件；不存在、读失败或不是合法 JSON 数组都返回 None。
@@ -104,9 +139,19 @@ impl TaskStore {
                 // 主文件存在但解析失败：先改名保留现场，再回退到 .bak
                 if self.file_path.exists() {
                     let ts = Local::now().format("%Y%m%d-%H%M%S");
+                    let stem = self
+                        .file_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("tasks");
+                    let ext = self
+                        .file_path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("json");
                     let corrupt = self
                         .file_path
-                        .with_file_name(format!("tasks.corrupt-{}.txt", ts));
+                        .with_file_name(format!("{}.corrupt-{}.{}", stem, ts, ext));
                     let _ = fs::rename(&self.file_path, &corrupt);
                 }
                 if let Some(tasks) = Self::parse_tasks(&self.backup_path()) {
@@ -120,6 +165,11 @@ impl TaskStore {
     /// 任一步失败都会返回可读的错误信息，调用方负责提示用户。
     pub fn save(&self) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&self.tasks).map_err(|e| e.to_string())?;
+        if let Some(dir) = self.file_path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs::create_dir_all(dir).map_err(|e| format!("创建数据目录失败：{}", e))?;
+            }
+        }
         let tmp = self.temp_path();
         fs::write(&tmp, &text).map_err(|e| format!("写入临时文件失败：{}", e))?;
 

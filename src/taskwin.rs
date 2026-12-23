@@ -156,12 +156,20 @@ pub fn create(store: Arc<Mutex<TaskStore>>) {
         };
         RegisterClassExW(&wc);
 
+        // 还原上次记住的窗口位置；位置失效（如外接屏已拔掉）时回退系统默认位置
+        let saved_pos = crate::settings::taskwin_pos()
+            .and_then(|p| crate::settings::valid_pos(p, WIN_W, WIN_H));
+        let (win_x, win_y) = match saved_pos {
+            Some((x, y)) => (x, y),
+            None => (CW_USEDEFAULT, CW_USEDEFAULT),
+        };
+
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             class,
             w!("待办事项"),
             WS_POPUP,
-            CW_USEDEFAULT, CW_USEDEFAULT, WIN_W, WIN_H,
+            win_x, win_y, WIN_W, WIN_H,
             None, None,
             GetModuleHandleW(None).unwrap(),
             None,
@@ -1288,6 +1296,13 @@ unsafe extern "system" fn task_wndproc(
                 ReleaseCapture();
                 invalidate_input(hwnd);
                 return LRESULT(0);
+            }
+            if s.dragging {
+                // 拖动结束：把窗口位置写入 settings.json，下次启动还原
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    crate::settings::set_taskwin_pos([rc.left, rc.top]);
+                }
             }
             s.dragging = false;
             ReleaseCapture();
