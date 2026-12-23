@@ -11,7 +11,6 @@ use windows::core::w;
 
 pub const BALL_SIZE: i32 = 100;
 const TIMER_BREATH: usize = 1;
-const TIMER_RIPPLE: usize = 2;
 
 /// 显示悬浮球（从托盘菜单调用）。
 pub unsafe fn show_ball() {
@@ -50,6 +49,24 @@ pub struct BallState {
     pub breath_dir: f32,
     pub anim_scale: f32,
     pub anim_target: f32,
+    /// 复用的离屏位图与内存 DC：每帧只重写像素，不再反复创建 / 销毁 DIB。
+    pub mem_dc: HDC,
+    pub dib_bits: *mut core::ffi::c_void,
+    /// 位图句柄（仅保活，像素通过 dib_bits 访问）。
+    pub _dib_bmp: HBITMAP,
+}
+
+impl BallState {
+    /// 把当前呼吸 / 缩放状态渲染进复用 DIB 并推送到分层窗口。
+    pub unsafe fn render_frame(&self) {
+        gdi::render_ball_into(
+            self.dib_bits as *mut u32,
+            BALL_SIZE,
+            self.breath,
+            self.anim_scale,
+        );
+        gdi::push_layered_mem(self.hwnd, self.mem_dc, BALL_SIZE, BALL_SIZE);
+    }
 }
 
 static mut BALL: *mut BallState = std::ptr::null_mut();
@@ -95,11 +112,36 @@ impl BallState {
                 breath_dir: 1.0,
                 anim_scale: 1.0,
                 anim_target: 1.0,
+                mem_dc: HDC::default(),
+                dib_bits: std::ptr::null_mut(),
+                _dib_bmp: HBITMAP::default(),
             }));
             BALL = st;
+
+            // 只创建一次离屏位图，供后续每一帧复用
+            let screen = GetDC(None);
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = BALL_SIZE;
+            bmi.bmiHeader.biHeight = -BALL_SIZE; // 自上而下
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
+            let mut dib_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let dib_bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut dib_bits, None, 0)
+                .unwrap_or_default();
+            let mem_dc = CreateCompatibleDC(screen);
+            SelectObject(mem_dc, dib_bmp);
+            ReleaseDC(None, screen);
+            st.dib_bits = dib_bits;
+            st._dib_bmp = dib_bmp;
+            st.mem_dc = mem_dc;
+
+            // 只保留呼吸定时器；不再挂一个 16ms 什么也不做的空转定时器
             SetTimer(hwnd, TIMER_BREATH, 50, None);
-            SetTimer(hwnd, TIMER_RIPPLE, 16, None);
             ShowWindow(hwnd, SW_SHOW);
+            // 立即画首帧，避免定时器首次触发前显示空白
+            st.render_frame();
             st
         }
     }
@@ -125,8 +167,7 @@ unsafe extern "system" fn ball_wndproc(
                 } else {
                     st.anim_scale = st.anim_target;
                 }
-                let px = gdi::render_ball(BALL_SIZE, st.breath, st.anim_scale);
-                gdi::push_layered(hwnd, &px, BALL_SIZE, BALL_SIZE);
+                let _ = st.render_frame();
             }
             LRESULT(0)
         }

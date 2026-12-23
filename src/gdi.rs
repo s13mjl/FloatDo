@@ -462,10 +462,11 @@ pub unsafe fn draw_chevron_aa(
     }
 }
 
-/// 渲染悬浮球像素（预乘 BGRA）。breath ∈ [0,1] 光晕脉动，anim_scale 缩放动画。
+/// 渲染悬浮球像素到调用方提供的缓冲区（预乘 BGRA，长度至少 size*size）。
+/// breath ∈ [0,1] 光晕脉动，anim_scale 缩放动画；直接写入复用 DIB，不分配临时 Vec。
 /// 边缘按 1px 覆盖率抗锯齿，避免圆形轮廓出现台阶。
-pub fn render_ball(size: i32, breath: f32, anim_scale: f32) -> Vec<u32> {
-    let mut px = vec![0u32; (size * size) as usize];
+pub unsafe fn render_ball_into(px: *mut u32, size: i32, breath: f32, anim_scale: f32) {
+    let px = std::slice::from_raw_parts_mut(px, (size * size) as usize);
     let cx = size as f32 / 2.0;
     let cy = size as f32 / 2.0;
     let scale = size as f32 / 100.0;
@@ -519,56 +520,33 @@ pub fn render_ball(size: i32, breath: f32, anim_scale: f32) -> Vec<u32> {
             px[(y * size + x) as usize] = (ai << 24) | (ri << 16) | (gi << 8) | bi;
         }
     }
-    px
 }
 
-/// 用逐像素 alpha 更新分层窗口（悬浮球）。
-pub unsafe fn push_layered(hwnd: HWND, px: &[u32], w: i32, h: i32) {
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // 自上而下
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
-
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    let hdc_screen = GetDC(None);
-    let hbmp = CreateDIBSection(hdc_screen, &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
-    if let Ok(hbmp) = hbmp {
-        if !bits.is_null() {
-            std::ptr::copy_nonoverlapping(px.as_ptr() as *const u8, bits as *mut u8, px.len() * 4);
-        }
-        let hdc_mem = CreateCompatibleDC(hdc_screen);
-        let old = SelectObject(hdc_mem, hbmp);
-        let pt_src = POINT { x: 0, y: 0 };
-        // 用窗口当前位置作为 pt_dst，不要固定 (0,0)
-        let mut rc = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut rc);
-        let pt_dst = POINT { x: rc.left, y: rc.top };
-        let sz = SIZE { cx: w, cy: h };
-        let blend = BLENDFUNCTION {
-            BlendOp: 0,       // AC_SRC_OVER
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: 1,   // AC_SRC_ALPHA
-        };
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            None,
-            Some(&pt_dst),
-            Some(&sz),
-            hdc_mem,
-            Some(&pt_src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-        SelectObject(hdc_mem, old);
-        DeleteObject(hbmp);
-        DeleteDC(hdc_mem);
-    }
-    ReleaseDC(None, hdc_screen);
+/// 把已渲染到复用内存 DC 的位图推送到分层窗口（不新建 DIB / 内存 DC）。
+pub unsafe fn push_layered_mem(hwnd: HWND, mem_dc: HDC, w: i32, h: i32) {
+    let pt_src = POINT { x: 0, y: 0 };
+    // 用窗口当前位置作为 pt_dst，不要固定 (0,0)
+    let mut rc = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut rc);
+    let pt_dst = POINT { x: rc.left, y: rc.top };
+    let sz = SIZE { cx: w, cy: h };
+    let blend = BLENDFUNCTION {
+        BlendOp: 0,       // AC_SRC_OVER
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: 1,   // AC_SRC_ALPHA
+    };
+    let _ = UpdateLayeredWindow(
+        hwnd,
+        None,
+        Some(&pt_dst),
+        Some(&sz),
+        mem_dc,
+        Some(&pt_src),
+        COLORREF(0),
+        Some(&blend),
+        ULW_ALPHA,
+    );
 }
 
 /// 生成托盘图标（32x32 紫色圆点 + 白色高光）。
